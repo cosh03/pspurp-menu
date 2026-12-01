@@ -150,13 +150,15 @@ static void find_paths(void) {
 
 /* ---- brightness, config ---------------------------------------------------------------------------- */
 
-static int b_min = 10, b_max = 100, b_saved = -1;
+static int b_min = 30, b_max = 100, b_saved = -1;
 
 static void model_range(void) {
 	if (linked((void *)sceKernelGetModel)) model = sceKernelGetModel();
 	/* 0 = PSP-1000: its older panel gets murky low down; everything else: 10..100. sceDisplaySetBrightness
 	 * takes 0..100; the built-in steps never go this low (the lowest is far brighter than 10). */
-	b_min = model == 0 ? 15 : 10;
+	/* hardware floor: below it the backlight goes fully off. Measured on the PSP Street E1000: 23 = black,
+	 * 24 = lit (owner, 2026-12-01). Other models not measured yet: 30 (a little high is fine, black is not). */
+	b_min = model == 10 ? 24 : 30;
 	b_max = 100;
 }
 
@@ -247,6 +249,29 @@ static u32 pad_now(void) {
 static void wait_release(u32 mask, unsigned max_ms) {
 	unsigned t0 = now_ms();
 	while ((pad_now() & mask) && now_ms() - t0 < max_ms) sceKernelDelayThread(16000);
+}
+
+/* ---- power callback (runs in the main thread during its *CB waits) --------------------------------------- */
+
+static volatile int power_suspending, power_resumed;
+
+static int power_cb(int unknown, int flags, void *arg) {
+	(void)unknown; (void)arg;
+	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) power_suspending = 1;
+	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; }
+	return 0;
+}
+
+static void power_cb_register(void) {
+	if (!linked((void *)sceKernelCreateCallback) || !linked((void *)scePowerRegisterCallback)) {
+		logs("power callback: imports missing");
+		return;
+	}
+	SceUID cb = sceKernelCreateCallback("PspurpMenuPower", power_cb, NULL);
+	int r = cb >= 0 ? scePowerRegisterCallback(-1, cb) : cb;
+	char line[48] = "power callback: ";
+	scat_hex(line, (u32)r);
+	logs(line);
 }
 
 /* ---- status for the panel -------------------------------------------------------------------------- */
@@ -416,8 +441,10 @@ static int run_menu(int system_first) {
 #endif
 	int frames = 0;
 	while (!act) {
-		sceDisplayWaitVblankStart();
+		if (linked((void *)sceDisplayWaitVblankStartCB)) sceDisplayWaitVblankStartCB();
+		else sceDisplayWaitVblankStart();
 		heartbeat = now_ms();
+		if (power_suspending) { act = ACT_RESUME; logs("menu: system is suspending, closing"); break; }
 		if (rescued) { act = ACT_RESUME; logs("menu: watchdog rescued, closing"); break; }
 		u32 b = pad_now(), pr = b & ~last;
 		unsigned t = now_ms();
@@ -589,6 +616,7 @@ static int main_thread(SceSize args, void *argp) {
 	find_paths();
 	model_range();
 	cfg_load();
+	power_cb_register();
 
 	char line[200] = "PSPURP menu " VERSION " model ";
 	scat_int(line, model);
@@ -645,7 +673,12 @@ static int main_thread(SceSize args, void *argp) {
 	u32 last = pad_now();
 
 	for (;;) {
-		sceKernelDelayThread(20000);
+		sceKernelDelayThreadCB(20000);   /* CB: lets power_cb run */
+		if (power_resumed) {
+			power_resumed = 0;
+			t_wake = now_ms() + 1000;
+			logs("power: resume complete");
+		}
 		unsigned t = now_ms();
 		u32 b = pad_now(), pr = b & ~last;
 		last = b;
@@ -746,6 +779,11 @@ static int main_thread(SceSize args, void *argp) {
 			else if (act == ACT_BACK) back_to_pspurp();
 			else if (act == ACT_SLEEP) {
 				cfg_save();
+				/* clean state first: menu closed, frame restored, game threads running, input unmasked (all
+				 * done by finish(1) above); give the game half a second to run, then ask for sleep */
+				sceKernelDelayThreadCB(500000);
+				logs("sleep: requesting suspend");
+				log_flush();
 				if (linked((void *)scePowerRequestSuspend)) scePowerRequestSuspend();
 			}
 		}

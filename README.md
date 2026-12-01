@@ -8,10 +8,10 @@ The menu shows the clock, battery % (charging / on AC) and volume (or Muted). It
 | Item | What it does |
 |---|---|
 | Resume | Closes the menu. HOME or Circle do the same. |
-| Brightness | Left/Right = 1 step, L/R = 10 steps, applied live with `sceDisplaySetBrightness`, from 10 to 100 (15 to 100 on a PSP-1000). That goes below the lowest built-in step. Saved to `<dev>:/PSP/PSPURP/menu.cfg` (`brightness=NN`) and re-applied at game start, after sleep, and 2 s after anything else sets its own level. |
+| Brightness | Left/Right = 1 step, L/R = 10 steps, applied live with `sceDisplaySetBrightness`, from a per-model floor to 100. The floor is 24 on the PSP Street E1000, where 23 or less turns the backlight fully off (measured). Every other model gets 30 until it is measured. A saved value below the floor is raised to the floor. Saved to `<dev>:/PSP/PSPURP/menu.cfg` (`brightness=NN`) and re-applied at game start, after sleep, and 2 s after anything else sets its own level. |
 | Screen mode | Only in our AGS player (`PSP/GAME/PSPURP/players/ags/`). It sends the player's Select+L chord (see below). |
 | Back to PSPURP | Chain-loads `<dev>:/PSP/GAME/PSPURP/EBOOT.PBP` with argv `[launcher, "pspurp-return=menu"]`, apitype MS2 (EF2 on ef0:), through `sctrlKernelLoadExecVSHWithApitype`, falling back to `sceKernelLoadExecVSHMs2`. Without a launcher the item reads "Quit to XMB" (`sceKernelExitVSHVSH`). |
-| Sleep | `scePowerRequestSuspend` after the game is resumed. |
+| Sleep | First the menu closes, the frame is restored, the game threads resume and input is unmasked. After 0.5 s, `scePowerRequestSuspend`. A power callback (the main thread waits with `*CB`) closes an open menu when the system starts suspending, and re-applies the brightness on resume. Sleep can't be tested under PSPLink: its USB session can block a resume. |
 | System menu | The panel says "Press HOME for the system menu". That HOME press opens the real dialog (Circle goes back). |
 
 Holding HOME for 1 s opens the menu directly in the "Press HOME for the system menu" state.
