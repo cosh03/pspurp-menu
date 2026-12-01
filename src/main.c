@@ -79,6 +79,10 @@ static char root[8] = "ms0:";        /* storage our files live on */
 static char cfg_path[64], log_path[64], launcher[80];
 static int has_launcher, is_ags, model = -1;
 static int paused;                     /* game threads suspended: no file I/O */
+/* the system is going to sleep (our request or the power switch) until resume + 1 s: no I/O of any kind (a
+ * Memory Stick write racing the suspend sequence left the PSP blinking green, never asleep) */
+static volatile int power_quiet;
+static unsigned t_quiet_end;
 static char logbuf[1536];
 static int loglen, log_started;
 
@@ -90,8 +94,8 @@ static void logs(const char *msg) {
 	scat_int(s, (int)(now_ms() / 100));   /* tenths of a second since boot */
 	scat(s, "] ");
 	if (slen(msg) < 200) scat(s, msg);
-	if (linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
-	{
+	if (!power_quiet && linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
+	if (!power_quiet) {
 		char o[240] = "pspurp_menu: ";
 		scat(o, s);
 		scat(o, "\n");
@@ -104,7 +108,7 @@ static void logs(const char *msg) {
 }
 
 static void log_flush(void) {
-	if (paused || !loglen) return;
+	if (paused || power_quiet || !loglen) return;
 	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
 	SceUID fd = sceIoOpen(log_path, fl, 0777);
 	if (fd >= 0) {
@@ -197,7 +201,7 @@ static void cfg_load(void) {
 }
 
 static void cfg_save(void) {
-	if (paused || b_saved < 0) return;
+	if (paused || power_quiet || b_saved < 0) return;
 	char t[96] = "";
 	scat(t, "# PSPURP menu (written by the plugin)\nbrightness=");
 	scat_int(t, b_saved);
@@ -264,16 +268,16 @@ static void wait_release(u32 mask, unsigned max_ms) {
 
 static volatile int power_suspending, power_resumed;
 
-static void logs(const char *msg);
+/* runs in our main thread while it waits with *CB; only sets flags and returns at once (no I/O, no logging) */
+static volatile int power_flags;
 static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
-	{
-		char line[40] = "power: callback flags ";
-		scat_hex(line, (u32)flags);
-		logs(line);
+	power_flags = flags;
+	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
+		power_suspending = 1;
+		power_quiet = 1;
 	}
 	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
-	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) power_suspending = 1;
 	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; }
 	return 0;
 }
@@ -789,8 +793,27 @@ static int main_thread(SceSize args, void *argp) {
 
 	for (;;) {
 		sceKernelDelayThreadCB(20000);   /* CB: lets power_cb run */
+		/* quiet ends 1 s after resume, or 60 s after it began if the suspend never happened */
+		static unsigned t_quiet_start;
+		if (power_quiet && !t_quiet_start) t_quiet_start = now_ms();
+		if (!power_quiet) t_quiet_start = 0;
+		if (power_quiet && t_quiet_end && now_ms() >= t_quiet_end) { power_quiet = 0; t_quiet_end = 0; }
+		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
+			power_quiet = 0;
+			logs("power: quiet timed out (no suspend happened)");
+		}
+		{
+			static int last_flags;
+			if (power_flags != last_flags) {
+				last_flags = power_flags;
+				char fl[40] = "power: callback flags ";
+				scat_hex(fl, (u32)last_flags);
+				logs(fl);   /* buffered; written after resume */
+			}
+		}
 		if (power_resumed) {
 			power_resumed = 0;
+			t_quiet_end = now_ms() + 1000;
 			t_wake = now_ms() + 1000;
 			char pl[96] = "power: resume complete; paused ";
 			scat_int(pl, paused);
@@ -911,7 +934,10 @@ static int main_thread(SceSize args, void *argp) {
 				sceKernelDelayThreadCB(500000);
 				logs("sleep: requesting suspend");
 				log_flush();
+				/* from here until resume: no file I/O, no tty writes; our thread just waits (CB) */
+				power_quiet = 1;
 				if (linked((void *)scePowerRequestSuspend)) scePowerRequestSuspend();
+				for (int i = 0; i < 100 && !power_resumed; i++) sceKernelDelayThreadCB(100000);
 			}
 		}
 		cfg_save();
