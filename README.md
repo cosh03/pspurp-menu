@@ -56,6 +56,14 @@ A shared-memory flag would need new code and a new build of every player, plus a
 - PSPLink's own threads are kernel threads and are not paused. A game started with `ld` is paused like any other.
 - `reset` in PSPLink unloads the plugin. A plugin installed in game.txt loads again only when a game is started from the XMB.
 
+## Developer mode ("PC control")
+
+With `<dev>:/PSP/GAME/PSPURP/dev.txt` on the card the plugin loads PSPLink (`PSP/GAME/PSPLINK/psplink.prx`,
+argv[0] = PSPLink's EBOOT, start dir host0:/) in every game except the launcher (which loads its own) and
+PSPLink itself, unless a module named PSPLINK is already there. It also runs the shared remote-input poller
+(`src/pspurp_remote.c`, canonical copy in pspurp-launcher): `press.sh home` on the laptop opens this menu,
+other buttons navigate it. No dev.txt: nothing of this runs (one stat at start).
+
 ## Install (the PSPURP PC app does this at sync)
 
 - PRO: `ms0:/SEPLUGINS/pspurp_menu.prx` plus the line `ms0:/SEPLUGINS/pspurp_menu.prx 1` in `SEPLUGINS/game.txt`.

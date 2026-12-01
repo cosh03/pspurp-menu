@@ -27,7 +27,9 @@
 #include <pspthreadman_kernel.h>
 #include <psploadcore.h>
 #include <systemctrl.h>
+#include <pspmodulemgr_kernel.h>
 #include "ui.h"
+#include "pspurp_remote.h"
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
 
@@ -256,6 +258,7 @@ static u32 pad_now(void) {
 	SceCtrlData pad;
 	mzero(&pad, sizeof pad);
 	if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) return 0;
+	pspurp_remote_apply(&pad);   /* developer mode: buttons from the PC, HOME included (press.sh home) */
 	return pad.Buttons;
 }
 
@@ -728,10 +731,50 @@ static void back_to_pspurp(void) {
 
 /* ---- main thread ----------------------------------------------------------------------------------- */
 
+/* ---- developer "PC control" mode -------------------------------------------------------------------- */
+/* With <root>/PSP/GAME/PSPURP/dev.txt the plugin loads PSPLink into every game the launcher started (the
+ * launcher loads its own), so pspsh / host0: / the remote input work in the players too. argv[0] = PSPLink's
+ * EBOOT: PSPLink finds its folder, and its `reset` / a game's sceKernelExitGame restart plain PSPLink. */
+static void dev_psplink(void) {
+	char p[80], prx[80], args[96];
+	scpy(p, root);
+	scat(p, "/PSP/GAME/PSPURP/dev.txt");
+	if (!exists(p)) return;
+	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/")) {
+		pspurp_remote_start(1);
+		return;
+	}
+	if (!linked((void *)sceKernelFindModuleByName) || !linked((void *)sceKernelLoadModule) ||
+	    !linked((void *)sceKernelStartModule)) { logs("dev: module imports not linked, no PSPLink"); return; }
+	if (sceKernelFindModuleByName("PSPLINK")) { logs("dev: PSPLink already loaded"); pspurp_remote_start(1); return; }
+	scpy(prx, root);
+	scat(prx, "/PSP/GAME/PSPLINK/psplink.prx");
+	int n = 0;
+	scpy(args, root);
+	scat(args, "/PSP/GAME/PSPLINK/EBOOT.PBP");
+	n = slen(args) + 1;
+	scpy(args + n, "host0:/");
+	n += slen("host0:/") + 1;
+	char line[160];
+	SceUID id = sceKernelLoadModule(prx, 0, NULL);
+	int r = id;
+	if (id >= 0) {
+		int st = 0;
+		r = sceKernelStartModule(id, n, args, &st, NULL);
+	}
+	scpy(line, "dev: PSPLink ");
+	scat(line, prx);
+	scat(line, r < 0 ? " failed " : " loaded ");
+	scat_hex(line, (u32)r);
+	logs(line);
+	pspurp_remote_start(1);
+}
+
 static int main_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	sceKernelDelayThread(1500000);
 	find_paths();
+	dev_psplink();
 	find_game_dir();
 	model_range();
 	cfg_load();
@@ -798,6 +841,7 @@ static int main_thread(SceSize args, void *argp) {
 		if (power_quiet && !t_quiet_start) t_quiet_start = now_ms();
 		if (!power_quiet) t_quiet_start = 0;
 		if (power_quiet && t_quiet_end && now_ms() >= t_quiet_end) { power_quiet = 0; t_quiet_end = 0; }
+		pspurp_remote_pause(power_quiet);
 		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
 			power_quiet = 0;
 			logs("power: quiet timed out (no suspend happened)");
