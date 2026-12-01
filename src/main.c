@@ -274,6 +274,9 @@ static void brightness_follow(void) {
 	}
 }
 
+static int system_trigger;   /* menu.cfg system_trigger=1 (experimental) */
+int sceImposeHomeButton(int value);   /* sceImpose_driver; meaning unverified */
+
 static void cfg_load(void) {
 	char t[256];
 	SceUID fd = sceIoOpen(cfg_path, PSP_O_RDONLY, 0);
@@ -282,6 +285,7 @@ static void cfg_load(void) {
 	sceIoClose(fd);
 	if (n <= 0) return;
 	t[n] = 0;
+	system_trigger = cfg_get_int(t, "system_trigger", 0) == 1;
 	int b = cfg_get_int(t, "brightness", -1);
 	if (b > 0) b_saved = clamp_b(b);
 }
@@ -292,6 +296,7 @@ static void cfg_save(void) {
 	scat(t, "# PSPURP menu (written by the plugin)\nbrightness=");
 	scat_int(t, b_saved);
 	scat(t, "\n");
+	if (system_trigger) scat(t, "system_trigger=1\n");
 	SceUID fd = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd >= 0) {
 		sceIoWrite(fd, t, slen(t));
@@ -583,8 +588,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	v.bright_max = b_max;
 	v.bright = get_bright();
 	v.sel = ITEM_RESUME;
-	v.system_wait = system_first;
-	if (system_first) popup(1);
+	(void)system_first;   /* the popup is never switched on while our overlay / pause is active */
 	v.hour = v.minute = -1;
 	v.battery = st_cache.battery; v.charging = st_cache.charging; v.ac = st_cache.ac;
 	v.volume = st_cache.volume; v.volume_max = 30; v.muted = st_cache.muted;
@@ -665,7 +669,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 		if (t - t_open > 5000) { act = ACT_RESUME; break; }
 		if (t - t_open > 2500 && v.sel == ITEM_RESUME) { v.sel = ITEM_BRIGHT; dirty = 1; }
 #endif
-		if (pr & PSP_CTRL_HOME) act = v.system_wait ? ACT_SYSTEM : ACT_RESUME;
+		if (pr & PSP_CTRL_HOME) act = ACT_RESUME;
 		else if (pr & PSP_CTRL_CIRCLE) {
 			if (v.system_wait) { v.system_wait = 0; popup(0); dirty = 1; }
 			else act = ACT_RESUME;
@@ -719,7 +723,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 				}
 				case ITEM_BACK: act = ACT_BACK; break;
 				case ITEM_SLEEP: act = ACT_SLEEP; break;
-				case ITEM_SYSTEM: v.system_wait = 1; popup(1); dirty = 1; break;
+				case ITEM_SYSTEM: act = ACT_SYSTEM; break;
 				default: break;
 				}
 			}
@@ -813,6 +817,112 @@ static void back_to_pspurp(void) {
 	}
 	log_flush();
 	sceKernelExitVSHVSH(NULL);
+}
+
+/* ---- handover to the system HOME dialog ------------------------------------------------------------
+ * Only with our menu fully closed (frame restored, game running, input unmasked): the popup goes on and the
+ * next HOME press reaches impose untouched (H_WAIT, 5 s). After that press (H_DIALOG) we watch for signs of
+ * the dialog (impose masking the game's buttons, a display layer changing); none within 1 s -> not shown,
+ * HOME is ours again. Otherwise ours again when the dialog is closed (Circle / Cross / HOME) or after 60 s.
+ * Experimental: menu.cfg system_trigger=1 calls sceImposeHomeButton(1) instead of waiting for a press. */
+
+enum { H_OFF, H_WAIT, H_DIALOG };
+static int hstate, h_released, h_evidence;
+static unsigned h_t0;
+static u32 h_icpt0;
+static u32 h_fb0[4];
+
+static void layers(u32 out[4]) {
+	for (int i = 0; i < 4; i++) {
+		void *tp = 0; int w = 0, f = 0, sy = 0;
+		out[i] = 0;
+		if (linked((void *)sceDisplay_driver_5B5AEFAD) && sceDisplay_driver_5B5AEFAD(i, &tp, &w, &f, &sy) >= 0)
+			out[i] = (u32)tp;
+	}
+}
+
+static void log_layers(const char *what) {
+	u32 l[4];
+	layers(l);
+	char line[120];
+	scpy(line, what);
+	scat(line, " layers");
+	for (int i = 0; i < 4; i++) { scat(line, " "); scat_hex(line, l[i]); }
+	scat(line, " intercept ");
+	scat_hex(line, sceCtrlGetButtonIntercept(USER_BUTTONS));
+	scat(line, " popup ");
+	scat_int(line, sceImposeGetHomePopup());
+	logs(line);
+}
+
+static void h_dialog_begin(void) {
+	hstate = H_DIALOG;
+	h_t0 = now_ms();
+	h_released = 0;
+	h_evidence = 0;
+	sceKernelDelayThread(50000);
+	log_layers("handover: HOME pressed,");
+}
+
+static void handover_start(const char *why) {
+	popup(1);
+	h_icpt0 = sceCtrlGetButtonIntercept(USER_BUTTONS);
+	layers(h_fb0);
+	hstate = H_WAIT;
+	h_t0 = now_ms();
+	char line[80] = "handover: ";
+	scat(line, why);
+	scat(line, " -> popup on, waiting 5 s for HOME");
+	logs(line);
+	log_layers("handover: start,");
+	if (system_trigger && linked((void *)sceImposeHomeButton)) {
+		int r = sceImposeHomeButton(1);
+		scpy(line, "handover: sceImposeHomeButton(1) = ");
+		scat_hex(line, (u32)r);
+		logs(line);
+		h_dialog_begin();
+	}
+}
+
+static void handover_end(const char *why) {
+	popup(0);
+	hstate = H_OFF;
+	char line[80] = "handover: ";
+	scat(line, why);
+	scat(line, " -> popup off, HOME is ours again");
+	logs(line);
+}
+
+/* returns 1 while HOME belongs to the system */
+static int handover_tick(u32 b, u32 pr, int *ignore_home) {
+	unsigned t = now_ms();
+	if (hstate == H_WAIT) {
+		if (pr & PSP_CTRL_HOME) h_dialog_begin();
+		else if (t - h_t0 > 5000) handover_end("no HOME press in 5 s");
+		return hstate != H_OFF;
+	}
+	if (hstate != H_DIALOG) return 0;
+	if (!(b & PSP_CTRL_HOME)) h_released = 1;
+	if (!h_evidence) {
+		u32 l[4];
+		layers(l);
+		int changed = sceCtrlGetButtonIntercept(USER_BUTTONS) != h_icpt0;
+		for (int i = 0; i < 4; i++) if (l[i] != h_fb0[i] && i != 0 && l[i]) changed = 1;
+		if (changed) { h_evidence = 1; log_layers("handover: dialog seen,"); }
+		else if (t - h_t0 > 1000) {
+			log_layers("handover: no sign of the dialog after 1 s,");
+			handover_end("dialog not seen");
+			if (b & PSP_CTRL_HOME) *ignore_home = 1;
+			return 0;
+		}
+	}
+	int done = (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) || t - h_t0 > HANDOVER_MAX_MS;
+	if (h_released && (pr & PSP_CTRL_HOME)) { done = 1; *ignore_home = 1; }
+	if (done) {
+		handover_end(t - h_t0 > HANDOVER_MAX_MS ? "60 s" : "dialog closed");
+		if (b & PSP_CTRL_HOME) *ignore_home = 1;
+	}
+	return hstate != H_OFF;
 }
 
 /* ---- main thread ----------------------------------------------------------------------------------- */
@@ -920,10 +1030,10 @@ static int main_thread(SceSize args, void *argp) {
 		/* still re-apply the brightness after sleep below, but never touch HOME */
 	}
 
-	unsigned t_start = now_ms(), t_popup = t_start, t_wake = 0, t_handover = 0;
+	unsigned t_start = now_ms(), t_popup = t_start, t_wake = 0;
 	unsigned t_home = 0, last_sys = sceKernelGetSystemTimeLow();
 	u64 last_rtc = 0;
-	int reapplied_boot = 0, home_down = 0, handover = 0, handover_released = 0, ignore_home = 0;
+	int reapplied_boot = 0, home_down = 0, ignore_home = 0;
 	if (linked((void *)sceRtcGetCurrentTick)) sceRtcGetCurrentTick(&last_rtc);
 	u32 last = pad_now();
 
@@ -992,17 +1102,9 @@ static int main_thread(SceSize args, void *argp) {
 		log_flush();
 		if (!armed || home_disabled_for_good) continue;
 
-		if (handover) {
-			/* the system dialog has HOME now; take it back once the dialog is done */
-			if (!(b & PSP_CTRL_HOME)) handover_released = 1;
-			int done = (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) || t - t_handover > HANDOVER_MAX_MS;
-			if (handover_released && (pr & PSP_CTRL_HOME)) { done = 1; ignore_home = 1; }
-			if (done) {
-				handover = 0;
-				logs("handover: done, HOME is ours again");
-				popup(0);
-				if (b & PSP_CTRL_HOME) ignore_home = 1;
-			}
+		if (hstate != H_OFF) {
+			if (handover_tick(b, pr, &ignore_home)) continue;
+			last = pad_now();
 			continue;
 		}
 		if (t - t_popup >= 1000) {   /* a game may switch the popup on again */
@@ -1021,7 +1123,12 @@ static int main_thread(SceSize args, void *argp) {
 #endif
 		if (pr & PSP_CTRL_HOME) { home_down = 1; t_home = t; logs("home: down"); }
 		else if (home_down && !(b & PSP_CTRL_HOME)) { home_down = 0; open = 1; }
-		else if (home_down && t - t_home >= HOLD_MS) { home_down = 0; open = 1; system_first = 1; logs("home: held 1 s"); }
+		else if (home_down && t - t_home >= HOLD_MS) {
+			home_down = 0;
+			logs("home: held 1 s");
+			handover_start("HOME held");
+			continue;
+		}
 		if (!open) continue;
 		log_flush();
 
@@ -1030,11 +1137,7 @@ static int main_thread(SceSize args, void *argp) {
 			if (paused || shown || ov_block >= 0) finish(0);
 			in_menu = 0;
 			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
-			popup(1);
-			handover = 1;
-			handover_released = 0;
-			t_handover = t;
-			logs("handover: menu failed, HOME to the system");
+			handover_start("menu failed");
 			log_flush();
 			continue;
 		}
@@ -1042,12 +1145,11 @@ static int main_thread(SceSize args, void *argp) {
 		scat_int(line, act);
 		logs(line);
 		if (act == ACT_SYSTEM) {
-			/* this HOME press already opened the system dialog (popup was on) */
-			finish(0);
-			handover = 1;
-			handover_released = 0;
-			t_handover = now_ms();
-			logs("handover: system dialog");
+			/* fully closed first (frame, threads, input), Cross released, settings written */
+			finish(1);
+			cfg_save();
+			log_flush();
+			handover_start("System menu item");
 		} else {
 			finish(1);
 #ifdef MENU_SELFTEST

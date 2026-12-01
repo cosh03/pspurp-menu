@@ -19,9 +19,11 @@ The menu shows the clock, battery % (charging / on AC) and volume (or Muted). It
 | Screen mode: <name> | Only in our AGS player. The plugin detects it by its EBOOT path, or under PSPLink by its module name "PSPURP AGS". Cross lets the game run under the overlay for about 1 s while it sends the Select+L chord (see below). The game is then paused again, and the panel shows the new mode read from `<game>/screen.cfg` and the new picture behind it. The game folder comes from the launcher's `state.txt` (`last=`). The footer tip reads "Select + L switches this during play". |
 | Back to PSPURP | Chain-loads `<dev>:/PSP/GAME/PSPURP/EBOOT.PBP` with argv `[launcher, "pspurp-return=menu"]`, apitype MS2 (EF2 on ef0:), through `sctrlKernelLoadExecVSHWithApitype`, falling back to `sceKernelLoadExecVSHMs2`. Without a launcher the item reads "Quit to XMB" (`sceKernelExitVSHVSH`). |
 | Sleep | First the menu closes, the frame is restored, the game threads resume and input is unmasked. After 0.5 s, `scePowerRequestSuspend`. From the suspend request, or the callback's suspending or power-switch flag, until 1 s after resume, the plugin does no I/O at all: no Memory Stick log or config writes and no tty output. A log write racing the suspend left the PSP blinking green and never asleep. The power callback (the main thread waits with `*CB`) only sets flags and returns at once. It closes an open menu when the system starts suspending and re-applies the brightness on resume. Sleep can't be tested under PSPLink: its USB session can block a resume. |
-| System menu | The panel says "Press HOME for the system menu". That HOME press opens the real dialog (Circle goes back). |
+| System menu | Closes our menu completely: frame restored, game running, input unmasked. Then the system popup goes on, and the next HOME press within 5 s reaches the Sony dialog untouched. The footer reads "X closes this menu, then press HOME". |
 
-Holding HOME for 1 s opens the menu directly in the "Press HOME for the system menu" state.
+Holding HOME for 1 s does the same without opening our menu: release it, then press HOME. Every handover step is logged with the display layers, the button intercept and the popup state.
+
+If no sign of the dialog appears within 1 s of that press, HOME is ours again. Signs of the dialog are impose masking the game's buttons, or a display layer changing. Otherwise HOME comes back after Circle, Cross or HOME, or after 60 s. No game thread is ever paused during a handover. `system_trigger=1` in menu.cfg (experimental) calls `sceImposeHomeButton(1)` instead of waiting for a press.
 
 ## How it works
 
