@@ -209,7 +209,7 @@ static void draw(uint16_t *d, const MenuView *v) {
 	if (v->system_wait)
 		text(d, PX + 12, fy, "Press HOME for the system menu   O back", 1, C_ACCENT);
 	else if (v->sel == ITEM_SYSTEM)
-		text(d, PX + 12, fy, "X closes this menu, then press HOME", 1, C_DIM);
+		text(d, PX + 12, fy, "X opens the system HOME menu", 1, C_DIM);
 	else if (v->sel == ITEM_SCREEN)
 		text(d, PX + 12, fy, "Tip: Select + L switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)

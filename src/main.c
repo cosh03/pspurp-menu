@@ -274,7 +274,7 @@ static void brightness_follow(void) {
 	}
 }
 
-static int system_trigger;   /* menu.cfg system_trigger=1 (experimental) */
+static int system_trigger = 1;   /* menu.cfg system_trigger=0: wait for a real HOME press instead */
 int sceImposeHomeButton(int value);   /* sceImpose_driver; meaning unverified */
 
 static void cfg_load(void) {
@@ -285,7 +285,7 @@ static void cfg_load(void) {
 	sceIoClose(fd);
 	if (n <= 0) return;
 	t[n] = 0;
-	system_trigger = cfg_get_int(t, "system_trigger", 0) == 1;
+	system_trigger = cfg_get_int(t, "system_trigger", 1) != 0;
 	int b = cfg_get_int(t, "brightness", -1);
 	if (b > 0) b_saved = clamp_b(b);
 }
@@ -296,7 +296,7 @@ static void cfg_save(void) {
 	scat(t, "# PSPURP menu (written by the plugin)\nbrightness=");
 	scat_int(t, b_saved);
 	scat(t, "\n");
-	if (system_trigger) scat(t, "system_trigger=1\n");
+	if (!system_trigger) scat(t, "system_trigger=0\n");
 	SceUID fd = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd >= 0) {
 		sceIoWrite(fd, t, slen(t));
@@ -827,7 +827,8 @@ static void back_to_pspurp(void) {
  * Experimental: menu.cfg system_trigger=1 calls sceImposeHomeButton(1) instead of waiting for a press. */
 
 enum { H_OFF, H_WAIT, H_DIALOG };
-static int hstate, h_released, h_evidence;
+static int hstate, h_released, h_evidence, h_trigger_step;
+static unsigned h_trigger_t;
 static unsigned h_t0;
 static u32 h_icpt0;
 static u32 h_fb0[4];
@@ -875,12 +876,20 @@ static void handover_start(const char *why) {
 	scat(line, " -> popup on, waiting 5 s for HOME");
 	logs(line);
 	log_layers("handover: start,");
-	if (system_trigger && linked((void *)sceImposeHomeButton)) {
-		int r = sceImposeHomeButton(1);
-		scpy(line, "handover: sceImposeHomeButton(1) = ");
-		scat_hex(line, (u32)r);
-		logs(line);
+	/* open the dialog right away: one synthetic HOME press for impose. 1) sceImposeHomeButton(1), the entry
+	 * the controller driver reports HOME through; 2) if impose shows nothing within 300 ms, HOME forced on in
+	 * the controller data for ~3 samples (button intercept APPLY). menu.cfg system_trigger=0 = wait for a
+	 * real press instead. */
+	if (system_trigger) {
 		h_dialog_begin();
+		h_trigger_t = now_ms();
+		h_trigger_step = 1;
+		if (linked((void *)sceImposeHomeButton)) {
+			int r = sceImposeHomeButton(1);
+			scpy(line, "handover: trigger 1 sceImposeHomeButton(1) = ");
+			scat_hex(line, (u32)r);
+			logs(line);
+		} else logs("handover: trigger 1 unavailable (import not linked)");
 	}
 }
 
@@ -908,7 +917,16 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
 		layers(l);
 		int changed = sceCtrlGetButtonIntercept(USER_BUTTONS) != h_icpt0;
 		for (int i = 0; i < 4; i++) if (l[i] != h_fb0[i] && i != 0 && l[i]) changed = 1;
-		if (changed) { h_evidence = 1; log_layers("handover: dialog seen,"); }
+		if (changed) { h_evidence = 1; h_trigger_step = 0; log_layers("handover: dialog seen,"); }
+		else if (h_trigger_step == 1 && t - h_trigger_t > 300) {
+			h_trigger_step = 2;
+			logs("handover: trigger 2, HOME forced on in the controller data for 50 ms");
+			sceCtrlSetButtonIntercept(PSP_CTRL_HOME, SCE_CTRL_MASK_APPLY_BUTTONS);
+			sceKernelDelayThread(50000);
+			sceCtrlSetButtonIntercept(PSP_CTRL_HOME, SCE_CTRL_MASK_NO_MASK);
+			h_released = 0;   /* that synthetic press must not count as "dialog closed" */
+			return 1;
+		}
 		else if (t - h_t0 > 1000) {
 			log_layers("handover: no sign of the dialog after 1 s,");
 			handover_end("dialog not seen");
