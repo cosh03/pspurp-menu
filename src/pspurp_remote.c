@@ -4,7 +4,7 @@
  *
  * Only when the stick has PSP/GAME/PSPURP/dev.txt (developer mode) AND PSPLink's usbhostfs is loaded
  * (host0:): a small thread reads host0:/pspurp-input at most every 50 ms (every 1 s while host0: is
- * missing) and the code that reads the pad ORs in what it says. Callers never block on USB. The laptop
+ * missing; never before the USB link has been up for 1.5 s) and the code that reads the pad ORs in what it says. Callers never block on USB. The laptop
  * tools (psplink-host press.sh, stick.sh, launch.sh) write the file, one command per line:
  *     <seq> press <buttons hex> <lx|-1> <ly|-1> <ms>
  *     <seq> launch <game id>
@@ -13,6 +13,8 @@
 #include "pspurp_remote.h"
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
+
+int sceUsbGetState(void);   /* sceUsb (user) / sceUsb_driver (kernel): link -lpspusb or -lpspusb_driver */
 
 static volatile int started, active, paused;
 static volatile unsigned r_mask;
@@ -76,10 +78,21 @@ static void parse_line(const char *p) {
 	}
 }
 
+/* host0: only once PSPLink's usbhostfs has a live link: USB connection established (0x002) for 1.5 s in a
+ * row. Opening host0: while PSPLink was still bringing its link up (state 0x221: cable in, not yet
+ * established, e.g. right after restart-launcher.sh) powered the PSP off. */
+static int link_ready(void) {
+	static unsigned long long up_since;
+	if (!(sceUsbGetState() & 0x002)) { up_since = 0; return 0; }
+	if (!up_since) up_since = now_us();
+	return now_us() - up_since >= 1500000;
+}
+
 static int poller(SceSize args, void *argp) {
 	static char buf[512];
 	for (;;) {
 		if (paused) { sceKernelDelayThread(200000); continue; }
+		if (!link_ready()) { sceKernelDelayThread(200000); continue; }
 		SceUID fd = sceIoOpen("host0:/pspurp-input", PSP_O_RDONLY, 0);
 		if (fd < 0) {
 			/* 0x80020321: no host0: device (PSPLink not loaded yet) */

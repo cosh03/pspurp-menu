@@ -11,7 +11,7 @@ CFLAGS = $(CFLAGS_EXTRA) -Os -G0 -Wall -Wextra -Wno-unused-parameter -fno-builti
 ASFLAGS = $(CFLAGS)
 LDFLAGS = -nostartfiles
 # sysmem_kernel_660 first: its sceKernelGetModel has the 6.60 NID
-LIBS = -lpspsystemctrl_kernel -lpspsysmem_kernel_660 -lpspmodulemgr_kernel_660 -lpsploadcore_kernel_660 -lpspctrl_driver -lpspdisplay_driver \
+LIBS = -lpspusb_driver -lpspsystemctrl_kernel -lpspsysmem_kernel_660 -lpspmodulemgr_kernel_660 -lpsploadcore_kernel_660 -lpspctrl_driver -lpspdisplay_driver \
        -lpsppower_driver -lpsprtc_driver
 
 PSPSDK = $(shell psp-config --pspsdk-path)
