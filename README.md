@@ -3,7 +3,11 @@
 A PRO / ARK-4 **game plugin** (kernel PRX, `pspurp_menu.prx`). In every game, HOME opens the PSPURP menu instead of
 the system "Quit the game?" dialog. The XMB/VSH never loads it.
 
-The menu shows the clock, battery % (charging / on AC) and volume (or Muted). Its items:
+The panel header has "PSPURP" with the game and engine under it (e.g. "The Cabin · AGS"), and the clock with the battery under it (%, charging / on AC / time left). Clock, battery, charger and volume refresh live every 250 ms while the menu is open. The panel is redrawn only when something changes.
+
+- **The game name.** For our players it is the `title` and `system` from the running game's `pspurp.json`. The game folder comes from the launcher's `state.txt` (`last=`), and a player is recognised by its module name. For any other game it is PARAM.SFO `TITLE`, from the EBOOT or from `disc0:`, shown as "PSP game".
+
+Its items:
 
 | Item | What it does |
 |---|---|
@@ -25,6 +29,12 @@ The menu shows the clock, battery % (charging / on AC) and volume (or Muted). It
 Holding HOME for 1 s does the same without opening our menu. Every handover step is logged with the display layers, the button intercept and the popup state.
 
 If no sign of the dialog appears within 1 s of that press, HOME is ours again. Signs of the dialog are impose masking the game's buttons, or a display layer changing. Otherwise HOME comes back after Circle, Cross or HOME, or after 60 s. No game thread is ever paused during a handover.
+
+## In the XMB
+
+The same PRX is also listed for the VSH: PRO `vsh.txt`, or the ARK `vsh,` line. There it only re-applies the saved brightness at startup and after sleep, and answers the idle dim the same way as in games.
+
+It has no menu, does not touch HOME and writes nothing. It reads menu.cfg once. If anything it needs is missing, its thread just ends.
 
 ## How it works
 

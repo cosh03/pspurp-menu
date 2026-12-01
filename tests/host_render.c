@@ -46,7 +46,7 @@ static MenuView base(void) {
 	MenuView v;
 	memset(&v, 0, sizeof v);
 	v.hour = 9; v.minute = 5; v.battery = 82; v.charging = 1; v.ac = 1; v.volume = 12; v.volume_max = 30;
-	v.bright = 42; v.bright_min = 10; v.bright_max = 100; v.sel = ITEM_RESUME; v.has_back = 1;
+	v.batt_min = -1; v.bright = 42; v.bright_min = 10; v.bright_max = 100; v.sel = ITEM_RESUME; v.has_back = 1;
 	return v;
 }
 
@@ -91,7 +91,8 @@ int main(void) {
 		CHECK(r > 80 && g > 80 && bl > 80 && r < 120);
 		MenuView m = base();
 		m.sel = fmt == 3 ? ITEM_BRIGHT : fmt == 2 ? ITEM_VOLUME : ITEM_RESUME;
-		if (fmt == 0) strcpy(m.info, "Info here");
+		if (fmt == 0) strcpy(m.game, "A Very Long Adventure Game Title \x01 AGS");
+		if (fmt == 3) { strcpy(m.game, "The Cabin \x01 AGS"); m.charging = 0; m.ac = 0; m.batt_min = 200; }
 		m.has_screen = fmt == 1;
 		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_SCREEN; }
 		ui_draw(ov, &m);

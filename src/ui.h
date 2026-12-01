@@ -5,6 +5,9 @@
 
 #include <stdint.h>
 
+/* a middle dot in MenuView text */
+#define UI_DOT '\x01'
+
 #define SCR_W 480
 #define SCR_H 272
 #define OV_STRIDE 512
@@ -21,7 +24,8 @@ typedef struct {
 	int charging, ac;
 	int volume, volume_max;  /* -1 = unknown */
 	int muted;
-	char info[40];           /* one short info item, right of the battery ("" = none) */
+	char game[48];           /* "The Cabin - AGS" under the title ("" = none) */
+	int batt_min;            /* battery time left in minutes, -1 = unknown */
 	int bright, bright_min, bright_max;  /* bright -1 = unknown */
 	int sel;                 /* selected item (ITEM_*) */
 	int has_screen;          /* show "Screen mode" */

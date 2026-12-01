@@ -40,6 +40,10 @@ static void fill(uint16_t *d, int x, int y, int w, int h, uint16_t c) {
 }
 
 static void glyph(uint16_t *d, int x, int y, char ch, int scale, uint16_t c) {
+	if (ch == UI_DOT) {   /* middle dot (the font is ASCII only) */
+		fill(d, x + 2 * scale, y + 3 * scale, 2 * scale, 2 * scale, c);
+		return;
+	}
 	if (ch < 32 || ch > 126) ch = '?';
 	const unsigned char *g = font8x8[ch - 32];
 	for (int r = 0; r < 8; r++)
@@ -158,19 +162,50 @@ static void draw(uint16_t *d, const MenuView *v) {
 		text(d, PX + PW - 12 - text_w(buf, 2), PY + 12, buf, 2, C_TEXT);
 	}
 
-	/* status line: battery left, one short info item right (MenuView.info) */
+	/* second line: battery under the clock (right), game under the title (left, truncated to fit) */
 	p = buf;
 	if (v->battery >= 0) {
-		p = cat(p, "Battery ");
 		p = cat_int(p, v->battery);
 		p = cat(p, "%");
 		if (v->charging) p = cat(p, " charging");
 		else if (v->ac) p = cat(p, " on AC");
+		else if (v->batt_min > 0) {
+			p = cat(p, " ");
+			p = cat_int(p, v->batt_min / 60);
+			p = cat(p, ":");
+			if (v->batt_min % 60 < 10) p = cat(p, "0");
+			p = cat_int(p, v->batt_min % 60);
+			p = cat(p, " left");
+		}
 	} else {
-		p = cat(p, v->ac ? "On AC power" : "Battery ?");
+		p = cat(p, v->ac ? "On AC power" : "");
 	}
-	text(d, PX + 12, PY + 36, buf, 1, v->battery >= 0 && v->battery <= 15 && !v->ac ? C_WARN : C_DIM);
-	text(d, PX + PW - 12 - text_w(v->info, 1), PY + 36, v->info, 1, C_DIM);
+	int bw_ = text_w(buf, 1);
+	text(d, PX + PW - 12 - bw_, PY + 36, buf, 1, v->battery >= 0 && v->battery <= 15 && !v->ac ? C_WARN : C_DIM);
+	if (v->game[0]) {
+		char g[48];
+		int max = (PW - 24 - bw_ - 12) / 7, n = 0;
+		while (v->game[n] && n < 47) n++;
+		if (max > 47) max = 47;
+		if (max < 4) max = 4;
+		if (n > max) {
+			/* keep the " . ENGINE" suffix, shorten the title with "..." */
+			int dot = -1;
+			for (int i = 0; i < n; i++) if (v->game[i] == UI_DOT) dot = i;
+			int suf = dot > 0 ? n - (dot - 1) : 0;    /* " " + dot + " ENGINE" */
+			if (suf > max - 4) suf = 0;
+			int k = max - 3 - suf;
+			while (k > 0 && v->game[k - 1] == ' ') k--;
+			int o = 0;
+			for (int i = 0; i < k; i++) g[o++] = v->game[i];
+			g[o++] = '.'; g[o++] = '.'; g[o++] = '.';
+			for (int i = n - suf; i < n; i++) g[o++] = v->game[i];
+			g[o] = 0;
+		} else {
+			for (int i = 0; i <= n; i++) g[i] = v->game[i];
+		}
+		text(d, PX + 12, PY + 36, g, 1, C_TEXT);
+	}
 	fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
 
 	int it[ITEM_COUNT], n = ui_items(v, it);

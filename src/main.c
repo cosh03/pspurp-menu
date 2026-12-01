@@ -90,7 +90,10 @@ static int loglen, log_started;
 
 void Kprintf(const char *fmt, ...);
 
+static int vsh_mode;   /* loaded in the XMB: brightness only, no I/O except reading menu.cfg */
+
 static void logs(const char *msg) {
+	if (vsh_mode) return;
 	char s[220];
 	scpy(s, "[");
 	scat_int(s, (int)(now_ms() / 100));   /* tenths of a second since boot */
@@ -110,7 +113,7 @@ static void logs(const char *msg) {
 }
 
 static void log_flush(void) {
-	if (paused || power_quiet || !loglen) return;
+	if (vsh_mode || paused || power_quiet || !loglen) return;
 	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
 	SceUID fd = sceIoOpen(log_path, fl, 0777);
 	if (fd >= 0) {
@@ -291,7 +294,7 @@ static void cfg_load(void) {
 }
 
 static void cfg_save(void) {
-	if (paused || power_quiet || b_saved < 0) return;
+	if (vsh_mode || paused || power_quiet || b_saved < 0) return;
 	char t[96] = "";
 	scat(t, "# PSPURP menu (written by the plugin)\nbrightness=");
 	scat_int(t, b_saved);
@@ -390,8 +393,9 @@ static void power_cb_register(void) {
 
 /* ---- status for the panel -------------------------------------------------------------------------- */
 
+/* clock, battery, volume. Also called while the game is paused (live panel): these are short reads of
+ * driver state; if one ever blocked on a lock a paused game thread holds, the watchdog resumes the game. */
 static void refresh_status(MenuView *v) {
-	if (paused) return;
 	ScePspDateTime t;
 	mzero(&t, sizeof t);
 	v->hour = v->minute = -1;
@@ -406,7 +410,9 @@ static void refresh_status(MenuView *v) {
 		v->battery = b >= 0 && b <= 100 ? b : -1;
 		v->charging = scePowerIsBatteryCharging() == 1;
 		v->ac = scePowerIsPowerOnline() == 1;
-	}
+		int m = linked((void *)scePowerGetBatteryLifeTime) ? scePowerGetBatteryLifeTime() : -1;
+		v->batt_min = m > 0 && m < 6000 ? m : -1;
+	} else v->batt_min = -1;
 	v->volume = -1;
 	v->volume_max = 30;
 	v->muted = 0;
@@ -417,13 +423,6 @@ static void refresh_status(MenuView *v) {
 	}
 }
 
-/* clock while paused: minutes since the menu opened, from the system timer (no RTC / syscon call) */
-static void tick_clock(MenuView *v, int h0, int m0, unsigned t_open) {
-	if (h0 < 0) return;
-	int m = h0 * 60 + m0 + (int)((now_ms() - t_open) / 60000);
-	v->hour = (m / 60) % 24;
-	v->minute = m % 60;
-}
 
 static u16 *ov_draw;      /* defined with the overlay below */
 static MenuView st_cache;
@@ -499,6 +498,137 @@ static int ags_running(void) {
 	return linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPURP AGS") != NULL;
 }
 
+/* ---- "The Cabin . AGS" under the title -------------------------------------------------------------- */
+
+static char game_label[48];
+static int game_label_done;
+
+/* "key": "value" in the first 4 KB of a JSON text (no escapes beyond \" kept simple) */
+static int json_str(const char *t, const char *key, char *out, int max) {
+	int kl = slen(key);
+	for (const char *p = t; *p; p++) {
+		if (*p != '"') continue;
+		int i = 0;
+		while (i < kl && p[1 + i] == key[i]) i++;
+		if (i != kl || p[1 + kl] != '"') continue;
+		const char *q = p + 2 + kl;
+		while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+		if (*q != ':') continue;
+		q++;
+		while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+		if (*q != '"') return 0;
+		q++;
+		int o = 0;
+		while (*q && *q != '"' && o < max - 1) {
+			if (*q == '\\' && q[1]) q++;
+			unsigned char c = (unsigned char)*q++;
+			out[o++] = c < 128 ? (char)c : '?';   /* the font is ASCII */
+		}
+		/* drop the "?" run of a multi-byte UTF-8 character: keep one */
+		out[o] = 0;
+		return o > 0;
+	}
+	return 0;
+}
+
+static const char *engine_name(const char *system) {
+	static const char *map[][2] = { { "ags", "AGS" }, { "love", "LOVE" }, { "pico8", "PICO-8" },
+		{ "tic80", "TIC-80" }, { "bitsy", "Bitsy" }, { "rpgmaker", "EasyRPG" }, { "easyrpg", "EasyRPG" } };
+	for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
+		const char *a = map[i][0], *b = system;
+		while (*a && *a == *b) { a++; b++; }
+		if (!*a && !*b) return map[i][1];
+	}
+	return system[0] ? "RetroArch" : "";
+}
+
+/* TITLE from a PARAM.SFO at offset off of file p */
+static int sfo_title(const char *p, u32 off, char *out, int max) {
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return 0;
+	static unsigned char b[2048];
+	sceIoLseek(fd, off, PSP_SEEK_SET);
+	int n = sceIoRead(fd, b, sizeof b);
+	sceIoClose(fd);
+	if (n < 20 || b[0] != 0 || b[1] != 'P' || b[2] != 'S' || b[3] != 'F') return 0;
+	u32 kt = b[8] | b[9] << 8 | b[10] << 16 | (u32)b[11] << 24, dt = b[12] | b[13] << 8 | b[14] << 16 | (u32)b[15] << 24;
+	u32 cnt = b[16] | b[17] << 8;
+	for (u32 i = 0; i < cnt && 20 + i * 16 + 16 <= (u32)n; i++) {
+		unsigned char *e = b + 20 + i * 16;
+		u32 ko = e[0] | e[1] << 8, dlen = e[4] | e[5] << 8, doff = e[12] | e[13] << 8 | e[14] << 16;
+		if (kt + ko + 6 > (u32)n) continue;
+		const char *k = (const char *)b + kt + ko;
+		if (k[0] == 'T' && k[1] == 'I' && k[2] == 'T' && k[3] == 'L' && k[4] == 'E' && k[5] == 0) {
+			int o = 0;
+			for (u32 j = 0; j < dlen && dt + doff + j < (u32)n && o < max - 1; j++) {
+				unsigned char c = b[dt + doff + j];
+				if (!c) break;
+				if (c < 128) out[o++] = (char)c;
+			}
+			out[o] = 0;
+			return o > 0;
+		}
+	}
+	return 0;
+}
+
+/* our players (module names) -> the game is the launcher's last one (state.txt) */
+static int pspurp_player_running(void) {
+	static const char *names[] = { "PSPURP AGS", "Balatro", "FAKE08", "BitsyPSP", "EasyRPG Player", "TIC80",
+		"RetroArch" };
+	if (!linked((void *)sceKernelFindModuleByName)) return 0;
+	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+		if (sceKernelFindModuleByName(names[i])) return 1;
+	return 0;
+}
+
+static void make_game_label(void) {
+	if (game_label_done || paused) return;
+	game_label_done = 1;
+	char title[40] = "", sys[16] = "";
+	if (pspurp_player_running() && game_dir[0]) {
+		char p[120];
+		static char t[4096];
+		scpy(p, game_dir);
+		scat(p, "/pspurp.json");
+		SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+		if (fd >= 0) {
+			int n = sceIoRead(fd, t, sizeof t - 1);
+			sceIoClose(fd);
+			t[n > 0 ? n : 0] = 0;
+			json_str(t, "title", title, sizeof title);
+			json_str(t, "system", sys, sizeof sys);
+		}
+	}
+	const char *eng = sys[0] ? engine_name(sys) : "";
+	if (!title[0]) {
+		/* any other game: PARAM.SFO TITLE (EBOOT.PBP: offset in the PBP header; UMD / ISO: disc0:) */
+		if (slen(boot_file) > 4) {
+			unsigned char h[12];
+			SceUID fd = sceIoOpen(boot_file, PSP_O_RDONLY, 0);
+			if (fd >= 0) {
+				int n = sceIoRead(fd, h, sizeof h);
+				sceIoClose(fd);
+				if (n == 12 && h[0] == 0 && h[1] == 'P' && h[2] == 'B' && h[3] == 'P')
+					sfo_title(boot_file, h[8] | h[9] << 8 | h[10] << 16 | (u32)h[11] << 24, title, sizeof title);
+			}
+		}
+		if (!title[0]) sfo_title("disc0:/PSP_GAME/PARAM.SFO", 0, title, sizeof title);
+		if (!eng[0]) eng = "PSP game";
+	}
+	char *o = game_label;
+	*o = 0;
+	if (title[0]) {
+		scpy(o, title);
+		char sep[4] = { ' ', UI_DOT, ' ', 0 };
+		scat(o, sep);
+	}
+	scat(o, eng);
+	char line[80] = "game: ";
+	scat(line, game_label);
+	logs(line);
+}
+
 static void copy_game_frame(void) {
 	void *top = 0;
 	int bw = 0, fmt = 0;
@@ -566,6 +696,7 @@ static int run_menu(int system_first) {
 	int bw = 0, fmt = 0;
 	refresh_status(&st_cache);         /* before pausing: power / impose / RTC calls are not made while paused */
 	int ags = ags_running();
+	make_game_label();
 	char sname[16];
 	sname[0] = 0;
 	if (ags) read_screen_name(sname);
@@ -593,8 +724,8 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	v.battery = st_cache.battery; v.charging = st_cache.charging; v.ac = st_cache.ac;
 	v.volume = st_cache.volume; v.volume_max = 30; v.muted = st_cache.muted;
 	v.hour = st_cache.hour; v.minute = st_cache.minute;
-	int h0 = v.hour, m0 = v.minute;
-	unsigned t_opened = now_ms();
+	v.batt_min = st_cache.batt_min;
+	scpy(v.game, game_label);
 	ui_draw_panel(panel_buf, &v);
 	ui_blit_panel(ov_draw, panel_buf);
 	ov_flush();
@@ -744,9 +875,9 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 				}
 			}
 		}
-		if (t - t_status >= 1000) {
+		if (t - t_status >= 250) {   /* live: clock, battery, charger, volume buttons */
 			t_status = t;
-			tick_clock(&v, h0, m0, t_opened);
+			refresh_status(&v);
 		}
 		(void)dirty;
 		/* redraw only when something on the panel changed, off-screen first */
@@ -1215,9 +1346,60 @@ static int main_thread(SceSize args, void *argp) {
 	return 0;
 }
 
+/* XMB instance (vsh.txt / PLUGINS.TXT "vsh,"): re-apply the saved brightness at startup and after sleep,
+ * answer the idle dim like in games. No menu, no HOME, no writes. Anything missing -> the thread just ends. */
+static int vsh_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	vsh_mode = 1;
+	sceKernelDelayThread(3000000);
+	if (!linked((void *)sceDisplayGetBrightness) || !linked((void *)sceDisplaySetBrightness) ||
+	    !linked((void *)sceKernelDelayThread))
+		return 0;
+	scpy(cfg_path, "ms0:/PSP/PSPURP/menu.cfg");
+	if (!exists(cfg_path)) scpy(cfg_path, "ef0:/PSP/PSPURP/menu.cfg");
+	if (!exists(cfg_path)) return 0;
+	model_range();
+	cfg_load();
+	if (b_saved <= 0) return 0;
+	int st = impose_step(), cur = get_bright();
+	if (st >= 0 && cur > 0) stock_level[st] = cur;
+	set_bright(b_saved);
+	u64 last_rtc = 0;
+	unsigned last_sys = sceKernelGetSystemTimeLow(), t_wake = 0;
+	int rtc_ok = linked((void *)sceRtcGetCurrentTick);
+	if (rtc_ok) sceRtcGetCurrentTick(&last_rtc);
+	for (;;) {
+		sceKernelDelayThread(50000);
+		unsigned t = now_ms();
+		if (linked((void *)sceCtrlPeekBufferPositive)) {   /* plain read: no developer-mode remote input here */
+			SceCtrlData pad;
+			mzero(&pad, sizeof pad);
+			if (sceCtrlPeekBufferPositive(&pad, 1) > 0 && (pad.Buttons & 0x00400000)) t_screen_btn = t;
+		}
+		if (rtc_ok) {
+			u64 rtc = 0;
+			sceRtcGetCurrentTick(&rtc);
+			unsigned sys = sceKernelGetSystemTimeLow();
+			long long gap = (long long)(rtc - last_rtc) - (long long)(unsigned)(sys - last_sys);
+			last_rtc = rtc;
+			last_sys = sys;
+			if (gap > 3000000LL) t_wake = t + 1000;
+		}
+		if (t_wake && t >= t_wake) { set_bright(b_saved); t_wake = 0; }
+		brightness_follow();
+	}
+	return 0;
+}
+
 int module_start(SceSize args, void *argp) {
 	(void)args; (void)argp;
-	if (sceKernelInitKeyConfig() != PSP_INIT_KEYCONFIG_GAME) return 0;   /* never in the XMB / POPS */
+	int kc = sceKernelInitKeyConfig();
+	if (kc == PSP_INIT_KEYCONFIG_VSH) {
+		SceUID th = sceKernelCreateThread("PspurpMenuVsh", vsh_thread, 0x20, 0x1000, 0, NULL);
+		if (th >= 0) sceKernelStartThread(th, 0, NULL);
+		return 0;
+	}
+	if (kc != PSP_INIT_KEYCONFIG_GAME) return 0;   /* POPS, updater, apps: nothing */
 	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	SceUID wd = sceKernelCreateThread("PspurpMenuWd", watchdog_thread, 0x0F, 0x1000, 0, NULL);
