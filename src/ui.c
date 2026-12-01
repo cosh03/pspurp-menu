@@ -121,7 +121,17 @@ static const char *label(const MenuView *v, int item) {
 	switch (item) {
 	case ITEM_RESUME: return "Resume";
 	case ITEM_BRIGHT: return "Brightness";
-	case ITEM_SCREEN: return "Screen mode";
+	case ITEM_SCREEN: {
+		static char b[40];
+		char *p = b;
+		*p = 0;
+		p = cat(p, "Screen mode");
+		if (v->screen_name[0]) {
+			p = cat(p, ": ");
+			cat(p, v->screen_name);
+		}
+		return b;
+	}
 	case ITEM_BACK: return v->has_back ? "Back to PSPURP" : "Quit to XMB";
 	case ITEM_SLEEP: return "Sleep";
 	default: return "System menu";
@@ -196,6 +206,8 @@ static void draw(uint16_t *d, const MenuView *v) {
 	fill(d, PX + 10, fy - 6, PW - 20, 1, C_BAR_BG);
 	if (v->system_wait)
 		text(d, PX + 12, fy, "Press HOME for the system menu   O back", 1, C_ACCENT);
+	else if (v->sel == ITEM_SCREEN)
+		text(d, PX + 12, fy, "Tip: Select + L switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)
 		text(d, PX + 12, fy, "<- -> fine   L R big steps   O resume", 1, C_DIM);
 	else

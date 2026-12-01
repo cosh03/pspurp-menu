@@ -25,6 +25,7 @@
 #include <psploadexec_kernel.h>
 #include <pspsysmem_kernel.h>
 #include <pspthreadman_kernel.h>
+#include <psploadcore.h>
 #include <systemctrl.h>
 #include "ui.h"
 
@@ -90,6 +91,12 @@ static void logs(const char *msg) {
 	scat(s, "] ");
 	if (slen(msg) < 200) scat(s, msg);
 	if (linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
+	{
+		char o[240] = "pspurp_menu: ";
+		scat(o, s);
+		scat(o, "\n");
+		sceIoWrite(1, o, slen(o));   /* PSPLink: shown in the shell / run-ags.sh log */
+	}
 	int n = slen(s);
 	if (loglen + n + 1 >= (int)sizeof logbuf) return;
 	for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
@@ -150,7 +157,7 @@ static void find_paths(void) {
 
 /* ---- brightness, config ---------------------------------------------------------------------------- */
 
-static int b_min = 30, b_max = 100, b_saved = -1;
+static int b_min = 30, b_max = 84, b_saved = -1;
 
 static void model_range(void) {
 	if (linked((void *)sceKernelGetModel)) model = sceKernelGetModel();
@@ -159,7 +166,9 @@ static void model_range(void) {
 	/* hardware floor: below it the backlight goes fully off. Measured on the PSP Street E1000: 23 = black,
 	 * 24 = lit (owner, 2026-12-01). Other models not measured yet: 30 (a little high is fine, black is not). */
 	b_min = model == 10 ? 24 : 30;
-	b_max = 100;
+	/* ceiling: 100 turns the E1000 backlight off (owner, 2026-12-01). 84 = the highest stock level; used for
+	 * every model until measured */
+	b_max = 84;
 }
 
 static int clamp_b(int v) { return v < b_min ? b_min : v > b_max ? b_max : v; }
@@ -255,8 +264,15 @@ static void wait_release(u32 mask, unsigned max_ms) {
 
 static volatile int power_suspending, power_resumed;
 
+static void logs(const char *msg);
 static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
+	{
+		char line[40] = "power: callback flags ";
+		scat_hex(line, (u32)flags);
+		logs(line);
+	}
+	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) power_suspending = 1;
 	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; }
 	return 0;
@@ -311,7 +327,89 @@ static void tick_clock(MenuView *v, int h0, int m0, unsigned t_open) {
 	v->minute = m % 60;
 }
 
+static u16 *ov_draw;      /* defined with the overlay below */
 static MenuView st_cache;
+
+/* the AGS player's Select+L chord: Select held, then L, then both released (250 ms steps: AGS games can
+ * run at 4-10 fps). rest = the mask mode the two buttons go back to (IGNORE while the menu is open). */
+static void inject_screen_chord(int rest) {
+	sceKernelDelayThread(150000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_APPLY_BUTTONS);
+	sceKernelDelayThread(250000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_APPLY_BUTTONS);
+	sceKernelDelayThread(250000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, rest);
+	sceKernelDelayThread(150000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, rest);
+}
+
+/* ---- AGS screen mode ------------------------------------------------------------------------------- */
+
+static char game_dir[96];   /* the game folder, from the launcher's state.txt (last=<id>) */
+
+static void find_game_dir(void) {
+	char p[80], t[400];
+	scpy(p, root);
+	scat(p, "/PSP/GAME/PSPURP/state.txt");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return;
+	int n = sceIoRead(fd, t, sizeof t - 1);
+	sceIoClose(fd);
+	if (n <= 0) return;
+	t[n] = 0;
+	for (char *q = t; *q; q++) {
+		if ((q == t || q[-1] == '\n') && q[0] == 'l' && q[1] == 'a' && q[2] == 's' && q[3] == 't' && q[4] == '=') {
+			char id[48];
+			int k = 0;
+			q += 5;
+			while (*q && *q != '\r' && *q != '\n' && *q != '/' && k < 47) id[k++] = *q++;
+			id[k] = 0;
+			if (!k) return;
+			scpy(game_dir, root);
+			scat(game_dir, "/PSP/GAME/PSPURP/games/");
+			scat(game_dir, id);
+			return;
+		}
+	}
+}
+
+/* the AGS player's current mode from <game>/screen.cfg ("" when unknown). File I/O: never while paused. */
+static void read_screen_name(char *out) {
+	out[0] = 0;
+	if (paused || !game_dir[0]) return;
+	char p[120], t[16];
+	scpy(p, game_dir);
+	scat(p, "/screen.cfg");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return;
+	int n = sceIoRead(fd, t, sizeof t - 1);
+	sceIoClose(fd);
+	int k = 0;
+	for (int i = 0; i < n && k < 15; i++) {
+		char c = t[i];
+		if (c == '\r' || c == '\n' || c == ' ') break;
+		if (c == '_' || c == '-') c = ' ';
+		if (k == 0 && c >= 'a' && c <= 'z') c = (char)(c - 32);
+		out[k++] = c;
+	}
+	out[k] = 0;
+}
+
+/* our AGS player is the running game: by EBOOT path, or (PSPLink) by its module name */
+static int ags_running(void) {
+	if (is_ags) return 1;
+	return linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPURP AGS") != NULL;
+}
+
+static void copy_game_frame(void) {
+	void *top = 0;
+	int bw = 0, fmt = 0;
+	sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);
+	const void *src = 0;
+	if (top && bw >= SCR_W && bw <= 1024 && fmt >= 0 && fmt <= 3)
+		src = (const void *)(0xA0000000 | ((u32)top & 0x1FFFFFFF));
+	ui_copy_frame(ov_draw, src, bw, fmt);
+}
 
 /* ---- the menu -------------------------------------------------------------------------------------- */
 
@@ -350,6 +448,7 @@ static void ov_flush(void) { sceKernelDcacheWritebackAll(); }
 
 static void close_overlay(void) {
 	if (shown) {
+		logs("close: priority 0 frame off");
 		sceDisplaySetFrameBufferInternal(0, 0, OV_STRIDE, 0, PSP_DISPLAY_SETBUF_NEXTFRAME);
 		sceDisplayWaitVblankStart();
 		sceDisplayWaitVblankStart();
@@ -368,6 +467,10 @@ static int run_menu(int system_first) {
 	void *top = 0;
 	int bw = 0, fmt = 0;
 	refresh_status(&st_cache);         /* before pausing: power / impose / RTC calls are not made while paused */
+	int ags = ags_running();
+	char sname[16];
+	sname[0] = 0;
+	if (ags) read_screen_name(sname);
 	logs("open: pausing");
 	heartbeat = now_ms();
 	in_menu = 1;
@@ -375,15 +478,13 @@ static int run_menu(int system_first) {
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_IGNORE_BUTTONS);
 	sceDisplayWaitVblankStart();
 	sceDisplayWaitVblankStart();       /* let a GE list already in flight land */
-	sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);
-	const void *src = 0;
-	if (top && bw >= SCR_W && bw <= 1024 && fmt >= 0 && fmt <= 3)
-		src = (const void *)(0xA0000000 | ((u32)top & 0x1FFFFFFF));
-	ui_copy_frame(ov_draw, src, bw, fmt);
+sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for the log */
+	copy_game_frame();
 
 	MenuView v;
 	mzero(&v, sizeof v);
-	v.has_screen = is_ags;
+	v.has_screen = ags;
+	scpy(v.screen_name, sname);
 	v.has_back = has_launcher;
 	v.bright_min = b_min;
 	v.bright_max = b_max;
@@ -497,7 +598,32 @@ static int run_menu(int system_first) {
 			if (pr & PSP_CTRL_CROSS) {
 				switch (v.sel) {
 				case ITEM_RESUME: act = ACT_RESUME; break;
-				case ITEM_SCREEN: act = ACT_SCREEN; break;
+				case ITEM_SCREEN: {
+					/* let the game run under the overlay just long enough to take the chord, then pause again
+					 * and show the new mode + the new picture behind the panel */
+					logs("screen: resuming the game for the Select+L chord");
+					resume_game();
+					heartbeat = now_ms();
+					inject_screen_chord(SCE_CTRL_MASK_IGNORE_BUTTONS);
+					sceKernelDelayThread(400000);
+					read_screen_name(v.screen_name);
+					heartbeat = now_ms();
+					pause_game();
+					sceDisplayWaitVblankStart();
+					sceDisplayWaitVblankStart();
+					copy_game_frame();
+					ui_draw_panel(panel_buf, &v);
+					ui_blit_panel(ov_draw, panel_buf);
+					ov_flush();
+					drawn = v;
+					scpy(line, "screen: now '");
+					scat(line, v.screen_name);
+					scat(line, "', paused ");
+					scat_int(line, nsusp);
+					logs(line);
+					last = pad_now();
+					break;
+				}
 				case ITEM_BACK: act = ACT_BACK; break;
 				case ITEM_SLEEP: act = ACT_SLEEP; break;
 				case ITEM_SYSTEM: v.system_wait = 1; popup(1); dirty = 1; break;
@@ -527,6 +653,7 @@ static void finish(int wait_buttons) {
 	close_overlay();
 	if (wait_buttons) wait_release(USER_BUTTONS, 10000);
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+	logs("close: input unmasked");
 	int n = nsusp;
 	resume_game();
 	in_menu = 0;
@@ -559,19 +686,6 @@ static int watchdog_thread(SceSize args, void *argp) {
 		}
 	}
 	return 0;
-}
-
-/* the AGS player's Select+L chord: Select held, then L, then both released (250 ms steps: AGS games can
- * run at 4-10 fps) */
-static void inject_screen_chord(void) {
-	sceKernelDelayThread(150000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_APPLY_BUTTONS);
-	sceKernelDelayThread(250000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_APPLY_BUTTONS);
-	sceKernelDelayThread(250000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_NO_MASK);
-	sceKernelDelayThread(150000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_NO_MASK);
 }
 
 static void back_to_pspurp(void) {
@@ -614,6 +728,7 @@ static int main_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	sceKernelDelayThread(1500000);
 	find_paths();
+	find_game_dir();
 	model_range();
 	cfg_load();
 	power_cb_register();
@@ -677,7 +792,19 @@ static int main_thread(SceSize args, void *argp) {
 		if (power_resumed) {
 			power_resumed = 0;
 			t_wake = now_ms() + 1000;
-			logs("power: resume complete");
+			char pl[96] = "power: resume complete; paused ";
+			scat_int(pl, paused);
+			scat(pl, " suspended ");
+			scat_int(pl, nsusp);
+			scat(pl, " in_menu ");
+			scat_int(pl, in_menu);
+			scat(pl, " shown ");
+			scat_int(pl, shown);
+			scat(pl, " intercept ");
+			scat_hex(pl, sceCtrlGetButtonIntercept(USER_BUTTONS));
+			scat(pl, " popup ");
+			scat_int(pl, sceImposeGetHomePopup());
+			logs(pl);
 		}
 		unsigned t = now_ms();
 		u32 b = pad_now(), pr = b & ~last;
@@ -772,10 +899,10 @@ static int main_thread(SceSize args, void *argp) {
 		} else {
 			finish(1);
 #ifdef MENU_SELFTEST
-			if (act == ACT_RESUME && getenv_chord) { inject_screen_chord(); logs("selftest: Select+L chord sent"); }
+			if (act == ACT_RESUME && getenv_chord) { inject_screen_chord(SCE_CTRL_MASK_NO_MASK); logs("selftest: Select+L chord sent"); }
 #endif
 			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) { ignore_home = 1; logs("home: still held after close"); }
-			if (act == ACT_SCREEN) inject_screen_chord();
+			if (act == ACT_SCREEN) inject_screen_chord(SCE_CTRL_MASK_NO_MASK);
 			else if (act == ACT_BACK) back_to_pspurp();
 			else if (act == ACT_SLEEP) {
 				cfg_save();

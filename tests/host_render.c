@@ -89,6 +89,7 @@ int main(void) {
 		MenuView m = base();
 		m.sel = fmt == 3 ? ITEM_BRIGHT : ITEM_RESUME;
 		m.has_screen = fmt == 1;
+		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_SCREEN; }
 		ui_draw(ov, &m);
 		/* outside the panel stays the copied frame */
 		rgb_of(ov[260 * OV_STRIDE + 5], &r, &g, &bl);

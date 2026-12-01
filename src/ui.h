@@ -26,6 +26,7 @@ typedef struct {
 	int has_screen;          /* show "Screen mode" */
 	int system_wait;         /* "press HOME for the system menu" state */
 	int has_back;            /* launcher found */
+	char screen_name[16];    /* current AGS screen mode ("" = unknown) */
 } MenuView;
 
 /* the visible items in order, returns their count */
