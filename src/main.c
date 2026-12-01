@@ -676,6 +676,22 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 		} else if (!v.system_wait) {
 			if (pr & PSP_CTRL_UP) { v.sel = ui_step(&v, -1); dirty = 1; }
 			if (pr & PSP_CTRL_DOWN) { v.sel = ui_step(&v, 1); dirty = 1; }
+			if (v.sel == ITEM_VOLUME && v.volume >= 0 && linked((void *)sceImposeSetParam)) {
+				int d = 0;
+				if (pr & PSP_CTRL_LEFT) d -= 1;
+				if (pr & PSP_CTRL_RIGHT) d += 1;
+				if (pr & PSP_CTRL_LTRIGGER) d -= 5;
+				if (pr & PSP_CTRL_RTRIGGER) d += 5;
+				if (d) {
+					int nv = v.volume + d;
+					if (nv < 0) nv = 0;
+					if (nv > 30) nv = 30;
+					if (nv != v.volume) {
+						sceImposeSetParam(PSP_IMPOSE_MAIN_VOLUME, nv);   /* the same setting the volume buttons change */
+						v.volume = nv;
+					}
+				}
+			}
 			if (v.sel == ITEM_BRIGHT && v.bright >= 0) {
 				int d = 0;
 				if (pr & PSP_CTRL_LEFT) d -= 1;

@@ -68,6 +68,9 @@ int main(void) {
 	CHECK(ui_items(&v, it) == ITEM_COUNT - 1);
 	v.sel = ITEM_BRIGHT;
 	CHECK(ui_step(&v, 1) == ITEM_BACK);
+	v.sel = ITEM_RESUME;
+	CHECK(ui_step(&v, 1) == ITEM_VOLUME);
+	v.sel = ITEM_BRIGHT;
 	v.has_screen = 1;
 	CHECK(ui_items(&v, it) == ITEM_COUNT);
 	CHECK(ui_step(&v, 1) == ITEM_SCREEN);
@@ -87,7 +90,8 @@ int main(void) {
 		rgb_of(ov[5 * OV_STRIDE + 5], &r, &g, &bl);
 		CHECK(r > 80 && g > 80 && bl > 80 && r < 120);
 		MenuView m = base();
-		m.sel = fmt == 3 ? ITEM_BRIGHT : ITEM_RESUME;
+		m.sel = fmt == 3 ? ITEM_BRIGHT : fmt == 2 ? ITEM_VOLUME : ITEM_RESUME;
+		if (fmt == 0) strcpy(m.info, "Info here");
 		m.has_screen = fmt == 1;
 		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_SCREEN; }
 		ui_draw(ov, &m);

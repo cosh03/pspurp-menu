@@ -6,9 +6,9 @@
 #define RGB(r, g, b) ((uint16_t)((((r) >> 3) & 31) | ((((g) >> 2) & 63) << 5) | ((((b) >> 3) & 31) << 11)))
 
 #define PX 88
-#define PY 36
+#define PY 28
 #define PW 304
-#define PH 200
+#define PH 216
 #define ROW_Y (PY + 60)
 #define ROW_H 19
 
@@ -122,6 +122,7 @@ void ui_copy_frame(uint16_t *dst, const void *src, int stride, int fmt) {
 static const char *label(const MenuView *v, int item) {
 	switch (item) {
 	case ITEM_RESUME: return "Resume";
+	case ITEM_VOLUME: return v->muted ? "Volume (muted)" : "Volume";
 	case ITEM_BRIGHT: return "Brightness";
 	case ITEM_SCREEN: {
 		static char b[40];
@@ -157,7 +158,7 @@ static void draw(uint16_t *d, const MenuView *v) {
 		text(d, PX + PW - 12 - text_w(buf, 2), PY + 12, buf, 2, C_TEXT);
 	}
 
-	/* status line: battery left, volume right */
+	/* status line: battery left, one short info item right (MenuView.info) */
 	p = buf;
 	if (v->battery >= 0) {
 		p = cat(p, "Battery ");
@@ -169,15 +170,7 @@ static void draw(uint16_t *d, const MenuView *v) {
 		p = cat(p, v->ac ? "On AC power" : "Battery ?");
 	}
 	text(d, PX + 12, PY + 36, buf, 1, v->battery >= 0 && v->battery <= 15 && !v->ac ? C_WARN : C_DIM);
-	p = buf;
-	if (v->muted) p = cat(p, "Muted");
-	else if (v->volume >= 0) {
-		p = cat(p, "Volume ");
-		p = cat_int(p, v->volume);
-		p = cat(p, "/");
-		cat_int(p, v->volume_max);
-	} else *p = 0;
-	text(d, PX + PW - 12 - text_w(buf, 1), PY + 36, buf, 1, C_DIM);
+	text(d, PX + PW - 12 - text_w(v->info, 1), PY + 36, v->info, 1, C_DIM);
 	fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
 
 	int it[ITEM_COUNT], n = ui_items(v, it);
@@ -188,14 +181,17 @@ static void draw(uint16_t *d, const MenuView *v) {
 			fill(d, PX + 8, y - 5, 3, ROW_H - 1, C_ACCENT);
 		}
 		text(d, PX + 18, y, label(v, item), 1, sel ? C_TEXT : C_DIM);
-		if (item == ITEM_BRIGHT && v->bright >= 0) {
-			int bx = PX + 120, bw = 120, range = v->bright_max - v->bright_min;
-			int f = range > 0 ? (v->bright - v->bright_min) * bw / range : bw;
+		int val = -1, lo = 0, hi = 0;
+		if (item == ITEM_BRIGHT) { val = v->bright; lo = v->bright_min; hi = v->bright_max; }
+		if (item == ITEM_VOLUME) { val = v->volume; lo = 0; hi = v->volume_max; }
+		if ((item == ITEM_BRIGHT || item == ITEM_VOLUME) && val >= 0) {
+			int bx = PX + 120, bw = 120, range = hi - lo;
+			int f = range > 0 ? (val - lo) * bw / range : bw;
 			if (f < 0) f = 0;
 			if (f > bw) f = bw;
 			fill(d, bx, y + 1, bw, 6, C_BAR_BG);
-			fill(d, bx, y + 1, f, 6, sel ? C_ACCENT : C_DIM);
-			fmt_int(buf, v->bright);
+			fill(d, bx, y + 1, f, 6, item == ITEM_VOLUME && v->muted ? C_BAR_BG : sel ? C_ACCENT : C_DIM);
+			fmt_int(buf, val);
 			text(d, PX + PW - 18 - text_w(buf, 1), y, buf, 1, sel ? C_TEXT : C_DIM);
 			if (sel) {
 				text(d, bx - 12, y, "<", 1, C_ACCENT);
@@ -214,6 +210,8 @@ static void draw(uint16_t *d, const MenuView *v) {
 		text(d, PX + 12, fy, "Tip: Select + L switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)
 		text(d, PX + 12, fy, "<- -> fine   L R big steps   O resume", 1, C_DIM);
+	else if (v->sel == ITEM_VOLUME)
+		text(d, PX + 12, fy, "<- -> volume   L R big steps   O resume", 1, C_DIM);
 	else
 		text(d, PX + 12, fy, "X choose   O resume   hold HOME: system", 1, C_DIM);
 }

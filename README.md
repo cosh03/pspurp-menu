@@ -8,6 +8,7 @@ The menu shows the clock, battery % (charging / on AC) and volume (or Muted). It
 | Item | What it does |
 |---|---|
 | Resume | Closes the menu. HOME or Circle do the same. |
+| Volume | 0 to 30, the system scale: `sceImposeSetParam(PSP_IMPOSE_MAIN_VOLUME)`, the same setting the volume buttons change. Read when the menu opens. Left/Right = 1 step, L/R = 5 steps. "(muted)" when muted. |
 | Brightness | Left/Right = 1 step, L/R = 10 steps, applied live with `sceDisplaySetBrightness`, from a per-model floor to a ceiling of 84, the highest stock level. 100 turns the E1000 backlight off (measured). The floor is 24 on the PSP Street E1000, where 23 or less turns the backlight fully off (measured). Every other model gets 30 until it is measured. A saved value below the floor is raised to the floor.
   The plugin follows the system's own brightness changes every 20 ms while a game runs:
   - **Idle dim:** a lower level with the impose step unchanged. The plugin dims relative to the user's level instead: 2/3 of it, never above the system's dim level, never below the floor.

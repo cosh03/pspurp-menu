@@ -13,7 +13,7 @@
 enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
 
 /* menu items; ITEM_SCREEN only shows for our AGS player */
-enum { ITEM_RESUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
+enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
 
 typedef struct {
 	int hour, minute;        /* -1 = unknown */
@@ -21,6 +21,7 @@ typedef struct {
 	int charging, ac;
 	int volume, volume_max;  /* -1 = unknown */
 	int muted;
+	char info[40];           /* one short info item, right of the battery ("" = none) */
 	int bright, bright_min, bright_max;  /* bright -1 = unknown */
 	int sel;                 /* selected item (ITEM_*) */
 	int has_screen;          /* show "Screen mode" */
@@ -39,9 +40,9 @@ int ui_step(const MenuView *v, int dir);
 void ui_copy_frame(uint16_t *dst, const void *src, int src_stride, int src_fmt);
 /* the panel rectangle (border included) */
 #define PANEL_X 86
-#define PANEL_Y 34
+#define PANEL_Y 26
 #define PANEL_W 308
-#define PANEL_H 204
+#define PANEL_H 220
 #define PANEL_BYTES (PANEL_W * PANEL_H * 2)
 
 /* draw the panel into a PANEL_W x PANEL_H scratch buffer, then copy it onto the overlay in one pass (drawing
