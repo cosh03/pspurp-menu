@@ -1,6 +1,7 @@
 /* PSPURP menu: drawing into the RGB565 overlay. Pure C, no PSP calls, no libc. */
 #include "ui.h"
 #include "font8x8.h"
+#include "icons.h"
 #include "theme.h"
 
 #define RGB(r, g, b) ((uint16_t)((((r) >> 3) & 31) | ((((g) >> 2) & 63) << 5) | ((((b) >> 3) & 31) << 11)))
@@ -215,12 +216,17 @@ static void draw(uint16_t *d, const MenuView *v) {
 			fill(d, PX + 8, y - 5, PW - 16, ROW_H - 1, C_SEL);
 			fill(d, PX + 8, y - 5, 3, ROW_H - 1, C_ACCENT);
 		}
-		text(d, PX + 18, y, label(v, item), 1, sel ? C_TEXT : C_DIM);
+		/* icon (accent when selected), then the label */
+		for (int r = 0; r < 8; r++)
+			for (int c = 0; c < 8; c++)
+				if (menu_icons[item][r] & (0x80 >> c))
+					fill(d, PX + 18 + c, y + r, 1, 1, sel ? C_ACCENT : C_DIM);
+		text(d, PX + 32, y, label(v, item), 1, sel ? C_TEXT : C_DIM);
 		int val = -1, lo = 0, hi = 0;
 		if (item == ITEM_BRIGHT) { val = v->bright; lo = v->bright_min; hi = v->bright_max; }
 		if (item == ITEM_VOLUME) { val = v->volume; lo = 0; hi = v->volume_max; }
 		if ((item == ITEM_BRIGHT || item == ITEM_VOLUME) && val >= 0) {
-			int bx = PX + 120, bw = 120, range = hi - lo;
+			int bx = PX + 150, bw = 92, range = hi - lo;
 			int f = range > 0 ? (val - lo) * bw / range : bw;
 			if (f < 0) f = 0;
 			if (f > bw) f = bw;
