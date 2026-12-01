@@ -1,6 +1,7 @@
 /* PSPURP menu: drawing into the RGB565 overlay. Pure C, no PSP calls, no libc. */
 #include "ui.h"
 #include "font8x8.h"
+#include "theme.h"
 
 #define RGB(r, g, b) ((uint16_t)((((r) >> 3) & 31) | ((((g) >> 2) & 63) << 5) | ((((b) >> 3) & 31) << 11)))
 
@@ -11,15 +12,16 @@
 #define ROW_Y (PY + 60)
 #define ROW_H 19
 
-static const uint16_t C_BG = RGB(18, 18, 30);
-static const uint16_t C_EDGE = RGB(150, 104, 226);
-static const uint16_t C_TEXT = RGB(236, 236, 242);
-static const uint16_t C_DIM = RGB(146, 146, 164);
-static const uint16_t C_SEL = RGB(66, 48, 110);
-static const uint16_t C_ACCENT = RGB(196, 156, 255);
-static const uint16_t C_SHADOW = RGB(0, 0, 0);
-static const uint16_t C_BAR_BG = RGB(44, 44, 62);
-static const uint16_t C_WARN = RGB(255, 170, 90);
+/* palette: theme.h, generated from ~/psp-easyrpg/pspurp-theme/theme.json (shared with the launcher and the PC app) */
+static const uint16_t C_BG = TH_BG_565;
+static const uint16_t C_EDGE = TH_EDGE_565;
+static const uint16_t C_TEXT = TH_TEXT_565;
+static const uint16_t C_DIM = TH_DIM_565;
+static const uint16_t C_SEL = TH_SEL_565;
+static const uint16_t C_ACCENT = TH_ACCENT_565;
+static const uint16_t C_SHADOW = TH_SHADOW_565;
+static const uint16_t C_BAR_BG = TH_BAR_BG_565;
+static const uint16_t C_WARN = TH_WARN_565;
 
 /* target surface: full overlay (stride 512, origin 0,0) or the panel scratch buffer (origin = panel corner) */
 static int g_stride = OV_STRIDE, g_ox, g_oy, g_w = SCR_W, g_h = SCR_H;
