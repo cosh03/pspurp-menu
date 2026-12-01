@@ -948,7 +948,8 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
 /* ---- developer "PC control" mode -------------------------------------------------------------------- */
 /* With <root>/PSP/GAME/PSPURP/dev.txt the plugin loads PSPLink into every game the launcher started (the
  * launcher loads its own), so pspsh / host0: / the remote input work in the players too. argv[0] = PSPLink's
- * EBOOT: PSPLink finds its folder, and its `reset` / a game's sceKernelExitGame restart plain PSPLink. */
+ * EBOOT: PSPLink finds its folder and `reset` restarts plain PSPLink; argv[2] "pspurp": sceKernelExitGame is not
+ * hooked (our fork), so quitting a game still goes to the XMB. */
 static void dev_psplink(void) {
 	char p[80], prx[80], args[96];
 	scpy(p, root);
@@ -969,6 +970,8 @@ static void dev_psplink(void) {
 	n = slen(args) + 1;
 	scpy(args + n, "host0:/");
 	n += slen("host0:/") + 1;
+	scpy(args + n, "pspurp");   /* our PSPLink fork: no sceKernelExitGame hook, HOME > quit still goes to the XMB */
+	n += slen("pspurp") + 1;
 	char line[160];
 	SceUID id = sceKernelLoadModule(prx, 0, NULL);
 	int r = id;
