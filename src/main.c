@@ -333,6 +333,7 @@ static void pause_game(void) {
 		if (!(info.attr & PSP_THREAD_ATTR_USER)) continue;           /* kernel threads (PSPLink, drivers) stay */
 		if (info.status & (PSP_THREAD_SUSPEND | PSP_THREAD_STOPPED | PSP_THREAD_KILLED)) continue;
 		if (ci_contains(info.name, "psplink")) continue;
+		if (ci_contains(info.name, "pspurp remote")) continue;               /* the game's remote-input poller: paused mid-read on host0: it would hold usbhostfs and starve ours */
 		if (sceKernelSuspendThread(ids[i]) >= 0) susp[nsusp++] = ids[i];
 	}
 	paused = 1;

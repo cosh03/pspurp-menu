@@ -127,7 +127,7 @@ int pspurp_remote_start(int kernel) {
 	int dev = 0;
 	for (int i = 0; i < 2 && !dev; i++) dev = sceIoGetstat(FLAGS[i], &st) >= 0;
 	if (!dev) return 0;
-	SceUID th = sceKernelCreateThread("pspurp remote", poller, 0x18, 0x2000, kernel ? 0 : PSP_THREAD_ATTR_USER, NULL);
+	SceUID th = sceKernelCreateThread("pspurp remote", poller, kernel ? 0x11 : 0x18, 0x2000, kernel ? 0 : PSP_THREAD_ATTR_USER, NULL);
 	if (th < 0) return 0;
 	sceKernelStartThread(th, 0, NULL);
 	active = 1;
