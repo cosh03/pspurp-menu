@@ -643,6 +643,9 @@ static int main_thread(SceSize args, void *argp) {
 			t_handover = now_ms();
 		} else {
 			finish(1);
+#ifdef MENU_SELFTEST
+			if (act == ACT_RESUME) { inject_screen_chord(); logs("selftest: Select+L chord sent"); }
+#endif
 			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) ignore_home = 1;
 			if (act == ACT_SCREEN) inject_screen_chord();
 			else if (act == ACT_BACK) back_to_pspurp();
