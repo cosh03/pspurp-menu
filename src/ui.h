@@ -1,0 +1,47 @@
+/* PSPURP menu: drawing (no PSP calls here, so tests/host_render.c can build it natively).
+ * The overlay surface is always RGB565 (PSP pixel format 0: red in the low 5 bits), 512 pixels per row. */
+#ifndef PSPURP_MENU_UI_H
+#define PSPURP_MENU_UI_H
+
+#include <stdint.h>
+
+#define SCR_W 480
+#define SCR_H 272
+#define OV_STRIDE 512
+
+/* PSP display pixel formats (PspDisplayPixelFormats) */
+enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
+
+/* menu items; ITEM_SCREEN only shows for our AGS player */
+enum { ITEM_RESUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
+
+typedef struct {
+	int hour, minute;        /* -1 = unknown */
+	int battery;             /* 0..100, -1 = no battery / unknown */
+	int charging, ac;
+	int volume, volume_max;  /* -1 = unknown */
+	int muted;
+	int bright, bright_min, bright_max;  /* bright -1 = unknown */
+	int sel;                 /* selected item (ITEM_*) */
+	int has_screen;          /* show "Screen mode" */
+	int system_wait;         /* "press HOME for the system menu" state */
+	int has_back;            /* launcher found */
+} MenuView;
+
+/* the visible items in order, returns their count */
+int ui_items(const MenuView *v, int out[ITEM_COUNT]);
+/* step the selection by dir (+1/-1), skipping hidden items */
+int ui_step(const MenuView *v, int dir);
+
+/* copy the game's frame (any format, any stride >= 480) into the 565 overlay, darkened.
+ * src NULL = no game frame (fill dark). */
+void ui_copy_frame(uint16_t *dst, const void *src, int src_stride, int src_fmt);
+/* draw the panel (only the panel area is touched) */
+void ui_draw(uint16_t *dst, const MenuView *v);
+
+/* config text "brightness=42\n..." -> value of key, or def */
+int cfg_get_int(const char *text, const char *key, int def);
+/* format a small int into buf (no libc printf in the kernel build); returns chars written */
+int fmt_int(char *buf, int v);
+
+#endif

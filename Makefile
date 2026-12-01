@@ -1,0 +1,21 @@
+# PSPURP menu: kernel PRX for PRO / ARK-4 (built on moonfall: ./build.sh)
+TARGET = pspurp_menu
+OBJS = src/main.o src/ui.o src/font8x8.o src/exports.o
+
+BUILD_PRX = 1
+USE_KERNEL_LIBS = 1
+USE_KERNEL_LIBC = 1
+PSP_FW_VERSION = 660
+
+CFLAGS = $(CFLAGS_EXTRA) -Os -G0 -Wall -Wextra -Wno-unused-parameter -fno-builtin -fno-pic -mno-gpopt -std=gnu99
+ASFLAGS = $(CFLAGS)
+LDFLAGS = -nostartfiles
+# sysmem_kernel_660 first: its sceKernelGetModel has the 6.60 NID
+LIBS = -lpspsystemctrl_kernel -lpspsysmem_kernel_660 -lpspctrl_driver -lpspdisplay_driver \
+       -lpsppower_driver -lpsprtc_driver
+
+PSPSDK = $(shell psp-config --pspsdk-path)
+include $(PSPSDK)/lib/build_prx.mak
+
+src/exports.c: src/exports.exp
+	psp-build-exports -b $< > $@

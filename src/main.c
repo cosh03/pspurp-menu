@@ -1,0 +1,672 @@
+/* PSPURP menu: a PRO / ARK-4 game plugin (kernel PRX) that replaces the HOME dialog in games with our menu.
+ *
+ * How it works (details in README.md):
+ *  - game mode only (sceKernelInitKeyConfig == GAME); the XMB/VSH never loads it (game.txt / "game," line).
+ *  - the system HOME dialog is switched off with sceImposeSetHomePopup(0); a kernel thread polls the pad
+ *    (kernel reads see HOME). Short press -> our menu. Hold ~1 s, or "System menu" -> the popup is switched
+ *    back on and the panel says "Press HOME"; that press opens the real dialog (impose sees it, we step aside).
+ *  - open: the game's user threads are suspended, user input is masked (sceCtrlSetButtonIntercept), the
+ *    game's current frame (16- or 32-bit) is copied, darkened, into our own 565 buffer, the panel is drawn
+ *    on it and shown on display priority 0 (sceDisplaySetFrameBufferInternal). Close = priority 0 off: the
+ *    game's own framebuffer was never written, so the screen comes back exactly.
+ *  - anything missing (unresolved import, no memory, display call fails) -> HOME goes to the system.
+ *  - no file I/O while the game is paused (a suspended thread may hold the Memory Stick lock). */
+#include <pspkernel.h>
+#include <pspsdk.h>
+#include <pspctrl.h>
+#include <pspctrl_kernel.h>
+#include <pspdisplay.h>
+#include <pspdisplay_kernel.h>
+#include <psppower.h>
+#include <psprtc.h>
+#include <pspimpose.h>
+#include <pspimpose_driver.h>
+#include <pspinit.h>
+#include <psploadexec_kernel.h>
+#include <pspsysmem_kernel.h>
+#include <pspthreadman_kernel.h>
+#include <systemctrl.h>
+#include "ui.h"
+
+PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
+
+#define VERSION "1.0"
+#define HOLD_MS 1000
+#define HANDOVER_MAX_MS 60000
+#define OV_BYTES (OV_STRIDE * SCR_H * 2)
+#define USER_BUTTONS 0xFFFF
+
+/* ---- tiny string helpers (no libc in a kernel plugin) ---------------------------------------------- */
+
+static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+static char *scat(char *d, const char *s) { d += slen(d); while (*s) *d++ = *s++; *d = 0; return d; }
+static void scpy(char *d, const char *s) { *d = 0; scat(d, s); }
+static void mzero(void *p, int n) { char *c = p; while (n--) *c++ = 0; }
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int ci_contains(const char *h, const char *n) {
+	int nl = slen(n);
+	for (; *h; h++) {
+		int i = 0;
+		while (i < nl && h[i] && lower(h[i]) == lower(n[i])) i++;
+		if (i == nl) return 1;
+	}
+	return 0;
+}
+static char *scat_int(char *d, int v) { d += slen(d); d += fmt_int(d, v); return d; }
+static char *scat_hex(char *d, unsigned v) {
+	d += slen(d);
+	for (int i = 7; i >= 0; i--) *d++ = "0123456789ABCDEF"[(v >> (i * 4)) & 15];
+	*d = 0;
+	return d;
+}
+
+static unsigned now_ms(void) { return sceKernelGetSystemTimeLow() / 1000; }
+
+/* an import stub the loader linked: kernel-to-kernel stubs become "j target" */
+static int linked(void *stub) { return stub && ((*(volatile u32 *)stub) >> 26) == 2; }
+
+/* ---- paths, log ------------------------------------------------------------------------------------ */
+
+static char boot_file[160];
+static char root[8] = "ms0:";        /* storage our files live on */
+static char cfg_path[64], log_path[64], launcher[80];
+static int has_launcher, is_ags, model = -1;
+static int paused;                     /* game threads suspended: no file I/O */
+static char logbuf[1536];
+static int loglen, log_started;
+
+static void logs(const char *s) {
+	int n = slen(s);
+	if (loglen + n + 1 >= (int)sizeof logbuf) return;
+	for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
+	logbuf[loglen++] = '\n';
+}
+
+static void log_flush(void) {
+	if (paused || !loglen) return;
+	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
+	SceUID fd = sceIoOpen(log_path, fl, 0777);
+	if (fd >= 0) {
+		sceIoWrite(fd, logbuf, loglen);
+		sceIoClose(fd);
+		log_started = 1;
+	}
+	loglen = 0;
+}
+
+static int exists(const char *p) {
+	SceIoStat st;
+	mzero(&st, sizeof st);
+	return sceIoGetstat(p, &st) >= 0;
+}
+
+static void find_paths(void) {
+	const char *f = sceKernelInitFileName();
+	scpy(boot_file, f ? f : "");
+	/* storage: the game's own (ms0/ef0), else whichever has the PSPURP launcher, else whichever has PSP/ */
+	const char *cands[3] = { 0, "ms0:", "ef0:" };
+	if (!slen(boot_file) || (lower(boot_file[0]) == 'e' && boot_file[1] == 'f')) cands[0] = "ef0:";
+	if (lower(boot_file[0]) == 'm' && lower(boot_file[1]) == 's') cands[0] = "ms0:";
+	int chosen = 0;
+	for (int pass = 0; pass < 2 && !chosen; pass++)
+		for (int i = 0; i < 3 && !chosen; i++) {
+			if (!cands[i]) continue;
+			char p[80];
+			scpy(p, cands[i]);
+			scat(p, pass == 0 ? "/PSP/GAME/PSPURP/EBOOT.PBP" : "/PSP");
+			if (exists(p)) {
+				scpy(root, cands[i]);
+				chosen = 1;
+				if (pass == 0) has_launcher = 1;
+			}
+		}
+	scpy(launcher, root);
+	scat(launcher, "/PSP/GAME/PSPURP/EBOOT.PBP");
+	char dir[48];
+	scpy(dir, root);
+	scat(dir, "/PSP/PSPURP");
+	sceIoMkdir(dir, 0777);
+	scpy(cfg_path, dir);
+	scat(cfg_path, "/menu.cfg");
+	scpy(log_path, dir);
+	scat(log_path, "/menu.log");
+	/* our AGS player has the Select+L screen-mode chord */
+	is_ags = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/ags/");
+}
+
+/* ---- brightness, config ---------------------------------------------------------------------------- */
+
+static int b_min = 10, b_max = 100, b_saved = -1;
+
+static void model_range(void) {
+	if (linked((void *)sceKernelGetModel)) model = sceKernelGetModel();
+	/* 0 = PSP-1000: its older panel gets murky low down; everything else: 10..100. sceDisplaySetBrightness
+	 * takes 0..100; the built-in steps never go this low (the lowest is far brighter than 10). */
+	b_min = model == 0 ? 15 : 10;
+	b_max = 100;
+}
+
+static int clamp_b(int v) { return v < b_min ? b_min : v > b_max ? b_max : v; }
+
+static int get_bright(void) {
+	if (!linked((void *)sceDisplayGetBrightness)) return -1;
+	int lv = -1, u = 0;
+	sceDisplayGetBrightness(&lv, &u);
+	return lv;
+}
+
+static void set_bright(int v) {
+	if (linked((void *)sceDisplaySetBrightness)) sceDisplaySetBrightness(clamp_b(v), 0);
+}
+
+static void cfg_load(void) {
+	char t[256];
+	SceUID fd = sceIoOpen(cfg_path, PSP_O_RDONLY, 0);
+	if (fd < 0) return;
+	int n = sceIoRead(fd, t, sizeof t - 1);
+	sceIoClose(fd);
+	if (n <= 0) return;
+	t[n] = 0;
+	int b = cfg_get_int(t, "brightness", -1);
+	if (b > 0) b_saved = clamp_b(b);
+}
+
+static void cfg_save(void) {
+	if (paused || b_saved < 0) return;
+	char t[96] = "";
+	scat(t, "# PSPURP menu (written by the plugin)\nbrightness=");
+	scat_int(t, b_saved);
+	scat(t, "\n");
+	SceUID fd = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd >= 0) {
+		sceIoWrite(fd, t, slen(t));
+		sceIoClose(fd);
+	}
+}
+
+/* ---- HOME popup ------------------------------------------------------------------------------------ */
+
+static void popup(int on) { sceImposeSetHomePopup(on ? 1 : 0); }
+
+/* ---- pausing the game ------------------------------------------------------------------------------ */
+
+#define MAX_THREADS 128
+static SceUID susp[MAX_THREADS];
+static int nsusp;
+
+static void pause_game(void) {
+	static SceUID ids[MAX_THREADS];
+	int n = 0;
+	nsusp = 0;
+	if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, MAX_THREADS, &n) < 0) return;
+	if (n > MAX_THREADS) n = MAX_THREADS;
+	SceUID me = sceKernelGetThreadId();
+	for (int i = 0; i < n; i++) {
+		if (ids[i] == me) continue;
+		SceKernelThreadInfo info;
+		mzero(&info, sizeof info);
+		info.size = sizeof info;
+		if (sceKernelReferThreadStatus(ids[i], &info) < 0) continue;
+		if (!(info.attr & PSP_THREAD_ATTR_USER)) continue;           /* kernel threads (PSPLink, drivers) stay */
+		if (info.status & (PSP_THREAD_SUSPEND | PSP_THREAD_STOPPED | PSP_THREAD_KILLED)) continue;
+		if (ci_contains(info.name, "psplink")) continue;
+		if (sceKernelSuspendThread(ids[i]) >= 0) susp[nsusp++] = ids[i];
+	}
+	paused = 1;
+}
+
+static void resume_game(void) {
+	for (int i = nsusp - 1; i >= 0; i--) sceKernelResumeThread(susp[i]);
+	nsusp = 0;
+	paused = 0;
+}
+
+/* ---- pad ------------------------------------------------------------------------------------------- */
+
+static u32 pad_now(void) {
+	SceCtrlData pad;
+	mzero(&pad, sizeof pad);
+	if (sceCtrlPeekBufferPositive(&pad, 1) <= 0) return 0;
+	return pad.Buttons;
+}
+
+static void wait_release(u32 mask, unsigned max_ms) {
+	unsigned t0 = now_ms();
+	while ((pad_now() & mask) && now_ms() - t0 < max_ms) sceKernelDelayThread(16000);
+}
+
+/* ---- status for the panel -------------------------------------------------------------------------- */
+
+static void refresh_status(MenuView *v) {
+	ScePspDateTime t;
+	mzero(&t, sizeof t);
+	v->hour = v->minute = -1;
+	if (linked((void *)sceRtcGetCurrentClockLocalTime) && sceRtcGetCurrentClockLocalTime(&t) >= 0) {
+		v->hour = t.hour;
+		v->minute = t.minute;
+	}
+	v->battery = -1;
+	v->charging = v->ac = 0;
+	if (linked((void *)scePowerGetBatteryLifePercent)) {
+		int b = scePowerGetBatteryLifePercent();
+		v->battery = b >= 0 && b <= 100 ? b : -1;
+		v->charging = scePowerIsBatteryCharging() == 1;
+		v->ac = scePowerIsPowerOnline() == 1;
+	}
+	v->volume = -1;
+	v->volume_max = 30;
+	v->muted = 0;
+	if (linked((void *)sceImposeGetParam)) {
+		int vol = sceImposeGetParam(PSP_IMPOSE_MAIN_VOLUME);
+		v->volume = vol >= 0 && vol <= 30 ? vol : -1;
+		v->muted = sceImposeGetParam(PSP_IMPOSE_MUTE) == 1;
+	}
+}
+
+/* ---- the menu -------------------------------------------------------------------------------------- */
+
+enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM };
+
+static SceUID ov_block = -1;
+static u16 *ov_draw;      /* cached alias (draw here, then write back) */
+static void *ov_show;     /* uncached alias, handed to the display */
+static int shown;
+
+static int ov_alloc(void) {
+	static const int parts[] = { 1, 2 };   /* kernel, then user (the game is paused while we hold it) */
+	for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES, NULL);
+		if (ov_block >= 0) {
+			u32 phys = (u32)sceKernelGetBlockHeadAddr(ov_block) & 0x1FFFFFFF;
+			ov_draw = (u16 *)(0x80000000 | phys);
+			ov_show = (void *)(0xA0000000 | phys);
+			return 1;
+		}
+	}
+	ov_block = -1;
+	return 0;
+}
+
+static void ov_free(void) {
+	if (ov_block >= 0) sceKernelFreePartitionMemory(ov_block);
+	ov_block = -1;
+}
+
+static void ov_flush(void) { sceKernelDcacheWritebackAll(); }
+
+static void close_overlay(void) {
+	if (shown) {
+		sceDisplaySetFrameBufferInternal(0, 0, OV_STRIDE, 0, PSP_DISPLAY_SETBUF_NEXTFRAME);
+		sceDisplayWaitVblankStart();
+		sceDisplayWaitVblankStart();
+		shown = 0;
+	}
+	ov_free();
+}
+
+/* open and run the menu; returns ACT_*. The game stays paused on return (caller resumes). */
+static int run_menu(int system_first) {
+	char line[96];
+	if (!ov_alloc()) {
+		logs("open: no memory for the overlay -> system HOME");
+		return ACT_FAIL;
+	}
+	void *top = 0;
+	int bw = 0, fmt = 0;
+	pause_game();
+	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_IGNORE_BUTTONS);
+	sceDisplayWaitVblankStart();
+	sceDisplayWaitVblankStart();       /* let a GE list already in flight land */
+	sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);
+	const void *src = 0;
+	if (top && bw >= SCR_W && bw <= 1024 && fmt >= 0 && fmt <= 3)
+		src = (const void *)(0xA0000000 | ((u32)top & 0x1FFFFFFF));
+	ui_copy_frame(ov_draw, src, bw, fmt);
+
+	MenuView v;
+	mzero(&v, sizeof v);
+	v.has_screen = is_ags;
+	v.has_back = has_launcher;
+	v.bright_min = b_min;
+	v.bright_max = b_max;
+	v.bright = get_bright();
+	v.sel = ITEM_RESUME;
+	v.system_wait = system_first;
+	if (system_first) popup(1);
+	refresh_status(&v);
+	ui_draw(ov_draw, &v);
+	ov_flush();
+	if (sceDisplaySetFrameBufferInternal(0, ov_show, OV_STRIDE, FMT_565, PSP_DISPLAY_SETBUF_NEXTFRAME) < 0) {
+		logs("open: sceDisplaySetFrameBufferInternal failed -> system HOME");
+		ov_free();
+		return ACT_FAIL;
+	}
+	shown = 1;
+	scpy(line, "open: frame ");
+	scat_hex(line, (u32)top);
+	scat(line, " w");
+	scat_int(line, bw);
+	scat(line, " fmt");
+	scat_int(line, fmt);
+	scat(line, ", paused ");
+	scat_int(line, nsusp);
+	scat(line, " threads");
+	logs(line);
+
+	u32 last = pad_now();
+	unsigned t_status = now_ms(), t_rep = 0;
+	int act = 0;
+#ifdef MENU_SELFTEST
+	unsigned t_open = now_ms();
+	if (v.bright >= 0) {   /* brightness round trip: -20, read back, restore */
+		int b0 = v.bright;
+		set_bright(b0 - 20);
+		scpy(line, "selftest: brightness ");
+		scat_int(line, b0);
+		scat(line, " -> set ");
+		scat_int(line, clamp_b(b0 - 20));
+		scat(line, " -> read ");
+		scat_int(line, get_bright());
+		logs(line);
+		sceKernelDelayThread(1500000);
+		set_bright(b0);
+	}
+#endif
+	while (!act) {
+		sceDisplayWaitVblankStart();
+		u32 b = pad_now(), pr = b & ~last;
+		unsigned t = now_ms();
+		int dirty = 0;
+		/* left/right auto-repeat on the brightness row */
+		if (b & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
+			if (pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) t_rep = t + 350;
+			else if (t >= t_rep) { pr |= b & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT); t_rep = t + 50; }
+		}
+		last = b;
+#ifdef MENU_SELFTEST
+		if (t - t_open > 5000) { act = ACT_RESUME; break; }
+		if (t - t_open > 2500 && v.sel == ITEM_RESUME) { v.sel = ITEM_BRIGHT; dirty = 1; }
+#endif
+		if (pr & PSP_CTRL_HOME) act = v.system_wait ? ACT_SYSTEM : ACT_RESUME;
+		else if (pr & PSP_CTRL_CIRCLE) {
+			if (v.system_wait) { v.system_wait = 0; popup(0); dirty = 1; }
+			else act = ACT_RESUME;
+		} else if (!v.system_wait) {
+			if (pr & PSP_CTRL_UP) { v.sel = ui_step(&v, -1); dirty = 1; }
+			if (pr & PSP_CTRL_DOWN) { v.sel = ui_step(&v, 1); dirty = 1; }
+			if (v.sel == ITEM_BRIGHT && v.bright >= 0) {
+				int d = 0;
+				if (pr & PSP_CTRL_LEFT) d -= 1;
+				if (pr & PSP_CTRL_RIGHT) d += 1;
+				if (pr & PSP_CTRL_LTRIGGER) d -= 10;
+				if (pr & PSP_CTRL_RTRIGGER) d += 10;
+				if (d) {
+					int nb = clamp_b(v.bright + d);
+					if (nb != v.bright) {
+						v.bright = nb;
+						set_bright(nb);
+						b_saved = nb;
+						dirty = 1;
+					}
+				}
+			}
+			if (pr & PSP_CTRL_CROSS) {
+				switch (v.sel) {
+				case ITEM_RESUME: act = ACT_RESUME; break;
+				case ITEM_SCREEN: act = ACT_SCREEN; break;
+				case ITEM_BACK: act = ACT_BACK; break;
+				case ITEM_SLEEP: act = ACT_SLEEP; break;
+				case ITEM_SYSTEM: v.system_wait = 1; popup(1); dirty = 1; break;
+				default: break;
+				}
+			}
+		}
+		if (t - t_status >= 500) {
+			t_status = t;
+			refresh_status(&v);
+			dirty = 1;
+		}
+		if (dirty && !act) {
+			ui_draw(ov_draw, &v);
+			ov_flush();
+		}
+	}
+	return act;
+}
+
+/* the game runs again; user buttons stay masked until everything is let go (a Cross that picked
+ * "Resume" must not reach the game) */
+static void finish(int wait_buttons) {
+	close_overlay();
+	if (wait_buttons) wait_release(USER_BUTTONS, 10000);
+	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+	resume_game();
+}
+
+/* the AGS player's Select+L chord: Select held, then L, then both released (250 ms steps: AGS games can
+ * run at 4-10 fps) */
+static void inject_screen_chord(void) {
+	sceKernelDelayThread(150000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_APPLY_BUTTONS);
+	sceKernelDelayThread(250000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_APPLY_BUTTONS);
+	sceKernelDelayThread(250000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_NO_MASK);
+	sceKernelDelayThread(150000);
+	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_NO_MASK);
+}
+
+static void back_to_pspurp(void) {
+	cfg_save();
+	if (has_launcher && exists(launcher)) {
+		static char args[128];
+		int n = 0;
+		for (int i = 0; launcher[i]; i++) args[n++] = launcher[i];
+		args[n++] = 0;
+		const char *tag = "pspurp-return=menu";
+		for (int i = 0; tag[i]; i++) args[n++] = tag[i];
+		args[n++] = 0;
+		struct SceKernelLoadExecVSHParam p;
+		mzero(&p, sizeof p);
+		p.size = sizeof p;
+		p.args = n;
+		p.argp = args;
+		p.key = "game";
+		int ef = lower(launcher[0]) == 'e';
+		int r = -1;
+		logs(ef ? "back: LoadExecVSH ef0 launcher" : "back: LoadExecVSH ms0 launcher");
+		log_flush();
+		if (linked((void *)sctrlKernelLoadExecVSHWithApitype))
+			r = sctrlKernelLoadExecVSHWithApitype(ef ? PSP_INIT_APITYPE_EF2 : PSP_INIT_APITYPE_MS2, launcher, &p);
+		else if (!ef && linked((void *)sceKernelLoadExecVSHMs2))
+			r = sceKernelLoadExecVSHMs2(launcher, &p);
+		char line[48] = "back: LoadExec failed ";
+		scat_hex(line, (u32)r);
+		logs(line);
+	} else {
+		logs("back: no launcher -> XMB");
+	}
+	log_flush();
+	sceKernelExitVSHVSH(NULL);
+}
+
+/* ---- main thread ----------------------------------------------------------------------------------- */
+
+static int main_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	sceKernelDelayThread(1500000);
+	find_paths();
+	model_range();
+	cfg_load();
+
+	char line[200] = "PSPURP menu " VERSION " model ";
+	scat_int(line, model);
+	scat(line, " file ");
+	scat(line, boot_file);
+	logs(line);
+	scpy(line, "root ");
+	scat(line, root);
+	scat(line, has_launcher ? " launcher yes" : " launcher no");
+	scat(line, is_ags ? " ags yes" : "");
+	scat(line, " brightness ");
+	scat_int(line, get_bright());
+	scat(line, " saved ");
+	scat_int(line, b_saved);
+	logs(line);
+
+	/* everything HOME handling needs; if one is missing we leave HOME to the system */
+	void *need[] = { (void *)sceImposeSetHomePopup, (void *)sceImposeGetHomePopup,
+	                 (void *)sceCtrlPeekBufferPositive, (void *)sceCtrlSetButtonIntercept,
+	                 (void *)sceDisplay_driver_63E22A26, (void *)sceDisplayGetFrameBuf,
+	                 (void *)sceDisplayWaitVblankStart, (void *)sceKernelGetThreadmanIdList,
+	                 (void *)sceKernelReferThreadStatus, (void *)sceKernelSuspendThread,
+	                 (void *)sceKernelResumeThread, (void *)sceKernelAllocPartitionMemory,
+	                 (void *)sceKernelGetBlockHeadAddr, (void *)sceKernelFreePartitionMemory,
+	                 (void *)sceKernelDcacheWritebackAll, (void *)sceKernelExitVSHVSH };
+	int armed = 1;
+	for (unsigned i = 0; i < sizeof need / sizeof need[0]; i++)
+		if (!linked(need[i])) {
+			scpy(line, "import ");
+			scat_int(line, (int)i);
+			scat(line, " not linked (stub word ");
+			scat_hex(line, *(volatile u32 *)need[i]);
+			scat(line, ") -> HOME left to the system");
+			logs(line);
+			armed = 0;
+		}
+	if (b_saved > 0) set_bright(b_saved);
+	if (armed && sceImposeSetHomePopup(0) < 0) {
+		logs("sceImposeSetHomePopup failed -> HOME left to the system");
+		armed = 0;
+	}
+	log_flush();
+	if (!armed) {
+		/* still re-apply the brightness after sleep below, but never touch HOME */
+	}
+
+	unsigned t_start = now_ms(), t_popup = t_start, t_bcheck = t_start, t_wake = 0, t_handover = 0;
+	unsigned t_home = 0, last_sys = sceKernelGetSystemTimeLow();
+	u64 last_rtc = 0;
+	int reapplied_boot = 0, home_down = 0, handover = 0, handover_released = 0, ignore_home = 0;
+	int b_seen = -1;
+	unsigned b_seen_t = 0;
+	if (linked((void *)sceRtcGetCurrentTick)) sceRtcGetCurrentTick(&last_rtc);
+	u32 last = pad_now();
+
+	for (;;) {
+		sceKernelDelayThread(20000);
+		unsigned t = now_ms();
+		u32 b = pad_now(), pr = b & ~last;
+		last = b;
+
+		/* woke from sleep? (the RTC ran on, the system timer did not) */
+		if (linked((void *)sceRtcGetCurrentTick)) {
+			u64 rtc = 0;
+			sceRtcGetCurrentTick(&rtc);
+			unsigned sys = sceKernelGetSystemTimeLow();
+			long long gap = (long long)(rtc - last_rtc) - (long long)(unsigned)(sys - last_sys);
+			last_rtc = rtc;
+			last_sys = sys;
+			if (gap > 3000000LL) {
+				t_wake = t + 1000;
+				logs("woke from sleep");
+			}
+		}
+		if (b_saved > 0) {
+			if (!reapplied_boot && t - t_start > 2500) { set_bright(b_saved); reapplied_boot = 1; }
+			if (t_wake && t >= t_wake) { set_bright(b_saved); t_wake = 0; }
+			/* something else (impose after the backlight came back on) set its own level: after it stayed
+			 * for 2 s, ours again */
+			if (t - t_bcheck >= 500) {
+				t_bcheck = t;
+				int cur = get_bright();
+				if (cur > 0 && cur != b_saved) {
+					if (cur != b_seen) { b_seen = cur; b_seen_t = t; }
+					else if (t - b_seen_t >= 2000) { set_bright(b_saved); b_seen = -1; logs("brightness re-applied"); }
+				} else b_seen = -1;
+			}
+		}
+		log_flush();
+		if (!armed) continue;
+
+		if (handover) {
+			/* the system dialog has HOME now; take it back once the dialog is done */
+			if (!(b & PSP_CTRL_HOME)) handover_released = 1;
+			int done = (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) || t - t_handover > HANDOVER_MAX_MS;
+			if (handover_released && (pr & PSP_CTRL_HOME)) { done = 1; ignore_home = 1; }
+			if (done) {
+				handover = 0;
+				popup(0);
+				if (b & PSP_CTRL_HOME) ignore_home = 1;
+			}
+			continue;
+		}
+		if (t - t_popup >= 1000) {   /* a game may switch the popup on again */
+			t_popup = t;
+			if (sceImposeGetHomePopup() != 0) popup(0);
+		}
+		if (ignore_home) {
+			if (!(b & PSP_CTRL_HOME)) ignore_home = 0;
+			continue;
+		}
+
+		int open = 0, system_first = 0;
+#ifdef MENU_SELFTEST
+		static int selftest_done;
+		if (!selftest_done && t - t_start > 12000) { selftest_done = 1; open = 1; logs("selftest: opening the menu"); }
+#endif
+		if (pr & PSP_CTRL_HOME) { home_down = 1; t_home = t; }
+		else if (home_down && !(b & PSP_CTRL_HOME)) { home_down = 0; open = 1; }
+		else if (home_down && t - t_home >= HOLD_MS) { home_down = 0; open = 1; system_first = 1; }
+		if (!open) continue;
+		log_flush();
+
+		int act = run_menu(system_first);
+		if (act == ACT_FAIL) {
+			if (paused || shown || ov_block >= 0) finish(0);
+			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+			popup(1);
+			handover = 1;
+			handover_released = 0;
+			t_handover = t;
+			log_flush();
+			continue;
+		}
+		scpy(line, "action ");
+		scat_int(line, act);
+		logs(line);
+		if (act == ACT_SYSTEM) {
+			/* this HOME press already opened the system dialog (popup was on) */
+			finish(0);
+			handover = 1;
+			handover_released = 0;
+			t_handover = now_ms();
+		} else {
+			finish(1);
+			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) ignore_home = 1;
+			if (act == ACT_SCREEN) inject_screen_chord();
+			else if (act == ACT_BACK) back_to_pspurp();
+			else if (act == ACT_SLEEP) {
+				cfg_save();
+				if (linked((void *)scePowerRequestSuspend)) scePowerRequestSuspend();
+			}
+		}
+		cfg_save();
+		last = pad_now();
+		log_flush();
+	}
+	return 0;
+}
+
+int module_start(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	if (sceKernelInitKeyConfig() != PSP_INIT_KEYCONFIG_GAME) return 0;   /* never in the XMB / POPS */
+	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	return 0;
+}
+
+int module_stop(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	return 0;
+}

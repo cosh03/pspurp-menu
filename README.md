@@ -1,0 +1,61 @@
+# PSPURP menu
+
+A PRO / ARK-4 **game plugin** (kernel PRX, `pspurp_menu.prx`). In every game, HOME opens the PSPURP menu instead of
+the system "Quit the game?" dialog. The XMB/VSH never loads it.
+
+The menu shows the clock, battery % (charging / on AC) and volume (or Muted). Its items:
+
+| Item | What it does |
+|---|---|
+| Resume | Closes the menu. HOME or Circle do the same. |
+| Brightness | Left/Right = 1 step, L/R = 10 steps, applied live with `sceDisplaySetBrightness`, from 10 to 100 (15 to 100 on a PSP-1000). That goes below the lowest built-in step. Saved to `<dev>:/PSP/PSPURP/menu.cfg` (`brightness=NN`) and re-applied at game start, after sleep, and 2 s after anything else sets its own level. |
+| Screen mode | Only in our AGS player (`PSP/GAME/PSPURP/players/ags/`). It sends the player's Select+L chord (see below). |
+| Back to PSPURP | Chain-loads `<dev>:/PSP/GAME/PSPURP/EBOOT.PBP` with argv `[launcher, "pspurp-return=menu"]`, apitype MS2 (EF2 on ef0:), through `sctrlKernelLoadExecVSHWithApitype`, falling back to `sceKernelLoadExecVSHMs2`. Without a launcher the item reads "Quit to XMB" (`sceKernelExitVSHVSH`). |
+| Sleep | `scePowerRequestSuspend` after the game is resumed. |
+| System menu | The panel says "Press HOME for the system menu". That HOME press opens the real dialog (Circle goes back). |
+
+Holding HOME for 1 s opens the menu directly in the "Press HOME for the system menu" state.
+
+## How it works
+
+- **Game mode only.** `module_start` returns without starting anything unless `sceKernelInitKeyConfig() == GAME`.
+- **HOME.** `sceImposeSetHomePopup(0)` turns the system dialog off. It is re-asserted every second in case a game turns it back on. A kernel thread polls `sceCtrlPeekBufferPositive` every 20 ms; kernel reads can see HOME.
+- **Handing HOME back to the system.** The popup goes back on, and our thread steps aside until the dialog has been dealt with: Circle, Cross, a second HOME press, or 60 s. Then the popup goes off again.
+- **Pause.** Every running user-mode thread (attr USER) is suspended, except threads named psplink*. Threads the game had already suspended are left as they are. All 16 user buttons are masked with `sceCtrlSetButtonIntercept(0xFFFF, IGNORE)`.
+  - On close the mask stays until every button is released, so the Cross that chose "Resume" never reaches the game. Then the threads are resumed.
+  - No file I/O happens while the game is paused, because a suspended thread may hold the Memory Stick lock.
+- **Drawing.**
+  - The displayed frame is read via `sceDisplayGetFrameBuf`, in any of the four formats (565 / 5551 / 4444 / 8888, any stride).
+  - It is copied and darkened into our own 512x272 RGB565 buffer (272 KB, from partition 1, else 2). The panel is drawn on that copy with an 8x8 font (the PSPSDK debug font).
+  - The copy is shown with `sceDisplaySetFrameBufferInternal(0, ...)`, display priority 0, above the game.
+  - On close, priority 0 is cleared and the game's own framebuffer shows again. It was never written to, so the screen is restored exactly. This also works with no game frame at all (PSPLink): the background is just dark.
+- **Failure means HOME goes to the system.** At start, every import HOME handling needs is checked. A kernel stub the loader linked is a `j` instruction; if a stub is not linked, the plugin never touches HOME and logs it. If the overlay memory or the display call fails, the popup goes back on and the next HOME press reaches the system dialog.
+- **Log.** `<dev>:/PSP/PSPURP/menu.log` is rewritten at every game start.
+- **Storage (`<dev>`).** The game's own device (ms0:/ef0:), else the device that has `PSP/GAME/PSPURP/EBOOT.PBP`, else the one that has `PSP/`. This covers the PSP Go's ef0:.
+
+### Screen mode: chord injection, not a shared flag
+
+The AGS player already cycles screen modes on Select+L (`Engine/platform/psp/psp_input.cpp`). The plugin presses that chord for it with `sceCtrlSetButtonIntercept(..., SCE_CTRL_MASK_APPLY_BUTTONS)`: Select, then L, then release, 250 ms per step so 4 fps games still see every step.
+
+A shared-memory flag would need new code and a new build of every player, plus an exported plugin API they import weakly. The chord needs no player change, and if the plugin is missing nothing breaks. Other players have no Select+L chord, so the item only shows in the AGS player.
+
+## Build and test
+
+- `./sync.sh` (laptop) rsyncs to moonfall, builds there, and fetches `pspurp_menu.prx` + `pspurp_menu_selftest.prx` + `out/` renders.
+- `tests/run.sh` runs on moonfall: a native gcc + ASan/UBSan build of `ui.c`. It checks every pixel format, the item order and config parsing, and writes PNG renders to `out/`.
+- `pspurp_menu_selftest.prx` is the same plugin built with `-DMENU_SELFTEST`. It opens the menu by itself 12 s after start, does a brightness round trip (-20, read back, restore), moves to the Brightness row and resumes after 5 s.
+- **Hardware test over PSPLink.** Use `ldstart host0:/pspurp_menu_selftest.prx` from pspsh after a `reset`, then run a game with `NORESET=1 run-ags.sh`. Afterwards, `cp ms0:/PSP/PSPURP/menu.log host0:/menu.log`.
+- **PPSSPP** can't run kernel plugins inside games: it has no PRO/ARK plugin loading, and none of the `*_driver` / `SystemCtrlForKernel` imports.
+
+### PSPLink notes
+
+- PSPLink is itself the running "game". `sceKernelInitFileName()` is empty under it, so there's no Screen mode, and "Back to PSPURP" ends the PSPLink session.
+- PSPLink's own threads are kernel threads and are not paused. A game started with `ld` is paused like any other.
+- `reset` in PSPLink unloads the plugin. A plugin installed in game.txt loads again only when a game is started from the XMB.
+
+## Install (the PSPURP PC app does this at sync)
+
+- PRO: `ms0:/SEPLUGINS/pspurp_menu.prx` plus the line `ms0:/SEPLUGINS/pspurp_menu.prx 1` in `SEPLUGINS/game.txt`.
+- ARK-4: the line `game, ms0:/SEPLUGINS/pspurp_menu.prx, on` in `SEPLUGINS/PLUGINS.TXT`.
+
+Licence: MIT. The font is the PSPSDK debug font (BSD).
