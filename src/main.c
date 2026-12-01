@@ -186,8 +186,92 @@ static int get_bright(void) {
 	return lv;
 }
 
+static int b_expected = -1;   /* the level we set last; anything else on the display was set by the system */
+
 static void set_bright(int v) {
-	if (linked((void *)sceDisplaySetBrightness)) sceDisplaySetBrightness(clamp_b(v), 0);
+	if (!linked((void *)sceDisplaySetBrightness)) return;
+	b_expected = clamp_b(v);
+	sceDisplaySetBrightness(b_expected, 0);
+}
+
+/* the system's stock level per brightness step (impose param 0..3), learned from what it sets */
+static int stock_level[4] = { -1, -1, -1, -1 };
+static int b_dimmed;          /* we answered an idle dim */
+
+static int impose_step(void) {
+	if (!linked((void *)sceImposeGetParam)) return -1;
+	int p = sceImposeGetParam(PSP_IMPOSE_BACKLIGHT_BRIGHTNESS);
+	return p >= 0 && p <= 3 ? p : -1;
+}
+
+static void logs(const char *msg);
+static void cfg_save(void);
+
+/* Keep the user's level against the system (impose / power), polled every 20 ms while the game runs:
+ *  - brightness step changed (a model with the screen button): the user picked a stock level -> adopt it;
+ *  - the system set its stock level again (activity after an idle dim, backlight back on): ours again;
+ *  - the system set something below its stock level with the step unchanged = idle dim: dim relative to
+ *    ours (2/3 of it, never above its dim level, never below the model floor);
+ *  - 0 = backlight off: leave it. */
+static unsigned t_screen_btn;   /* last press of the screen (brightness) button */
+
+static void brightness_follow(void) {
+	static int last_step = -2, last_cur = -2, last_unk = -2, nlog;
+	int cur = -1, unk = 0, step = impose_step();
+	if (linked((void *)sceDisplayGetBrightness)) sceDisplayGetBrightness(&cur, &unk);
+	/* every change the system makes, for the log (first 40) */
+	if ((cur != last_cur || unk != last_unk || step != last_step) && nlog < 40) {
+		nlog++;
+		char line[80] = "brightness: display ";
+		scat_int(line, cur);
+		scat(line, " unk ");
+		scat_int(line, unk);
+		scat(line, " step ");
+		scat_int(line, step);
+		scat(line, " ours ");
+		scat_int(line, b_expected);
+		logs(line);
+	}
+	last_cur = cur;
+	last_unk = unk;
+	if (b_saved <= 0 || b_expected < 0) { last_step = step; return; }
+	if (last_step == -2) last_step = step;
+	if (cur < 0) return;
+	if (step != last_step) {
+		last_step = step;
+		/* a new step counts as the user's pick only right after the screen button */
+		if (cur > 0 && cur != b_expected && t_screen_btn && now_ms() - t_screen_btn < 1500) {
+			if (step >= 0) stock_level[step] = cur;
+			b_saved = clamp_b(cur);
+			b_dimmed = 0;
+			set_bright(b_saved);
+			char line[64] = "brightness: screen button -> ";
+			scat_int(line, b_saved);
+			logs(line);
+			cfg_save();
+		}
+		return;
+	}
+	if (cur == b_expected || cur == 0) return;
+	int stock = step >= 0 ? stock_level[step] : -1;
+	if (stock < 0 || cur >= stock) {
+		if (step >= 0 && cur > stock) stock_level[step] = cur;
+		set_bright(b_saved);
+		if (b_dimmed) logs("brightness: system restored its level -> ours");
+		b_dimmed = 0;
+	} else {
+		int d = b_saved * 2 / 3;
+		if (d > cur) d = cur;
+		set_bright(d);    /* clamp_b keeps the floor */
+		if (!b_dimmed) {
+			char line[64] = "brightness: idle dim ";
+			scat_int(line, cur);
+			scat(line, " -> ");
+			scat_int(line, b_expected);
+			logs(line);
+		}
+		b_dimmed = 1;
+	}
 }
 
 static void cfg_load(void) {
@@ -291,7 +375,9 @@ static void power_cb_register(void) {
 		return;
 	}
 	SceUID cb = sceKernelCreateCallback("PspurpMenuPower", power_cb, NULL);
+	/* slot -1 ("any free") returned 0x80000004 in a game on 6.60 PRO: try the slots from the top down */
 	int r = cb >= 0 ? scePowerRegisterCallback(-1, cb) : cb;
+	for (int slot = 15; cb >= 0 && r < 0 && slot >= 0; slot--) r = scePowerRegisterCallback(slot, cb);
 	char line[48] = "power callback: ";
 	scat_hex(line, (u32)r);
 	logs(line);
@@ -815,6 +901,15 @@ static int main_thread(SceSize args, void *argp) {
 			logs(line);
 			armed = 0;
 		}
+	{
+		int st = impose_step(), cur = get_bright();
+		if (st >= 0 && cur > 0) stock_level[st] = cur;
+		scpy(line, "brightness: stock step ");
+		scat_int(line, st);
+		scat(line, " level ");
+		scat_int(line, cur);
+		logs(line);
+	}
 	if (b_saved > 0) set_bright(b_saved);
 	if (armed && sceImposeSetHomePopup(0) < 0) {
 		logs("sceImposeSetHomePopup failed -> HOME left to the system");
@@ -825,12 +920,10 @@ static int main_thread(SceSize args, void *argp) {
 		/* still re-apply the brightness after sleep below, but never touch HOME */
 	}
 
-	unsigned t_start = now_ms(), t_popup = t_start, t_bcheck = t_start, t_wake = 0, t_handover = 0;
+	unsigned t_start = now_ms(), t_popup = t_start, t_wake = 0, t_handover = 0;
 	unsigned t_home = 0, last_sys = sceKernelGetSystemTimeLow();
 	u64 last_rtc = 0;
 	int reapplied_boot = 0, home_down = 0, handover = 0, handover_released = 0, ignore_home = 0;
-	int b_seen = -1;
-	unsigned b_seen_t = 0;
 	if (linked((void *)sceRtcGetCurrentTick)) sceRtcGetCurrentTick(&last_rtc);
 	u32 last = pad_now();
 
@@ -876,6 +969,7 @@ static int main_thread(SceSize args, void *argp) {
 		unsigned t = now_ms();
 		u32 b = pad_now(), pr = b & ~last;
 		last = b;
+		if (b & 0x00400000) t_screen_btn = t;   /* PSP_CTRL_SCREEN */
 
 		/* woke from sleep? (the RTC ran on, the system timer did not) */
 		if (linked((void *)sceRtcGetCurrentTick)) {
@@ -893,17 +987,8 @@ static int main_thread(SceSize args, void *argp) {
 		if (b_saved > 0) {
 			if (!reapplied_boot && t - t_start > 2500) { set_bright(b_saved); reapplied_boot = 1; }
 			if (t_wake && t >= t_wake) { set_bright(b_saved); t_wake = 0; }
-			/* something else (impose after the backlight came back on) set its own level: after it stayed
-			 * for 2 s, ours again */
-			if (t - t_bcheck >= 500) {
-				t_bcheck = t;
-				int cur = get_bright();
-				if (cur > 0 && cur != b_saved) {
-					if (cur != b_seen) { b_seen = cur; b_seen_t = t; }
-					else if (t - b_seen_t >= 2000) { set_bright(b_saved); b_seen = -1; logs("brightness re-applied"); }
-				} else b_seen = -1;
-			}
 		}
+		if (!power_quiet) brightness_follow();
 		log_flush();
 		if (!armed || home_disabled_for_good) continue;
 
