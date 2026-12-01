@@ -42,6 +42,11 @@ static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static char *scat(char *d, const char *s) { d += slen(d); while (*s) *d++ = *s++; *d = 0; return d; }
 static void scpy(char *d, const char *s) { *d = 0; scat(d, s); }
 static void mzero(void *p, int n) { char *c = p; while (n--) *c++ = 0; }
+static int memcmp_(const void *a, const void *b, int n) {
+	const char *x = a, *y = b;
+	while (n--) if (*x++ != *y++) return 1;
+	return 0;
+}
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 static int ci_contains(const char *h, const char *n) {
 	int nl = slen(n);
@@ -60,6 +65,7 @@ static char *scat_hex(char *d, unsigned v) {
 	return d;
 }
 
+
 static unsigned now_ms(void) { return sceKernelGetSystemTimeLow() / 1000; }
 
 /* an import stub the loader linked: kernel-to-kernel stubs become "j target" */
@@ -75,7 +81,15 @@ static int paused;                     /* game threads suspended: no file I/O */
 static char logbuf[1536];
 static int loglen, log_started;
 
-static void logs(const char *s) {
+void Kprintf(const char *fmt, ...);
+
+static void logs(const char *msg) {
+	char s[220];
+	scpy(s, "[");
+	scat_int(s, (int)(now_ms() / 100));   /* tenths of a second since boot */
+	scat(s, "] ");
+	if (slen(msg) < 200) scat(s, msg);
+	if (linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
 	int n = slen(s);
 	if (loglen + n + 1 >= (int)sizeof logbuf) return;
 	for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
@@ -238,6 +252,7 @@ static void wait_release(u32 mask, unsigned max_ms) {
 /* ---- status for the panel -------------------------------------------------------------------------- */
 
 static void refresh_status(MenuView *v) {
+	if (paused) return;
 	ScePspDateTime t;
 	mzero(&t, sizeof t);
 	v->hour = v->minute = -1;
@@ -263,23 +278,37 @@ static void refresh_status(MenuView *v) {
 	}
 }
 
+/* clock while paused: minutes since the menu opened, from the system timer (no RTC / syscon call) */
+static void tick_clock(MenuView *v, int h0, int m0, unsigned t_open) {
+	if (h0 < 0) return;
+	int m = h0 * 60 + m0 + (int)((now_ms() - t_open) / 60000);
+	v->hour = (m / 60) % 24;
+	v->minute = m % 60;
+}
+
+static MenuView st_cache;
+
 /* ---- the menu -------------------------------------------------------------------------------------- */
 
 enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM };
 
 static SceUID ov_block = -1;
 static u16 *ov_draw;      /* cached alias (draw here, then write back) */
+static u16 *panel_buf;    /* panel scratch (cached), drawn off-screen then copied onto the overlay */
 static void *ov_show;     /* uncached alias, handed to the display */
 static int shown;
+static volatile unsigned heartbeat;     /* menu thread alive (ms) */
+static volatile int in_menu, rescued;   /* rescued: the watchdog resumed the game */
 
 static int ov_alloc(void) {
 	static const int parts[] = { 1, 2 };   /* kernel, then user (the game is paused while we hold it) */
 	for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES, NULL);
+		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES + PANEL_BYTES, NULL);
 		if (ov_block >= 0) {
 			u32 phys = (u32)sceKernelGetBlockHeadAddr(ov_block) & 0x1FFFFFFF;
 			ov_draw = (u16 *)(0x80000000 | phys);
 			ov_show = (void *)(0xA0000000 | phys);
+			panel_buf = ov_draw + OV_BYTES / 2;
 			return 1;
 		}
 	}
@@ -313,6 +342,10 @@ static int run_menu(int system_first) {
 	}
 	void *top = 0;
 	int bw = 0, fmt = 0;
+	refresh_status(&st_cache);         /* before pausing: power / impose / RTC calls are not made while paused */
+	logs("open: pausing");
+	heartbeat = now_ms();
+	in_menu = 1;
 	pause_game();
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_IGNORE_BUTTONS);
 	sceDisplayWaitVblankStart();
@@ -333,15 +366,23 @@ static int run_menu(int system_first) {
 	v.sel = ITEM_RESUME;
 	v.system_wait = system_first;
 	if (system_first) popup(1);
-	refresh_status(&v);
-	ui_draw(ov_draw, &v);
+	v.hour = v.minute = -1;
+	v.battery = st_cache.battery; v.charging = st_cache.charging; v.ac = st_cache.ac;
+	v.volume = st_cache.volume; v.volume_max = 30; v.muted = st_cache.muted;
+	v.hour = st_cache.hour; v.minute = st_cache.minute;
+	int h0 = v.hour, m0 = v.minute;
+	unsigned t_opened = now_ms();
+	ui_draw_panel(panel_buf, &v);
+	ui_blit_panel(ov_draw, panel_buf);
 	ov_flush();
+	MenuView drawn = v;
 	if (sceDisplaySetFrameBufferInternal(0, ov_show, OV_STRIDE, FMT_565, PSP_DISPLAY_SETBUF_NEXTFRAME) < 0) {
 		logs("open: sceDisplaySetFrameBufferInternal failed -> system HOME");
 		ov_free();
 		return ACT_FAIL;
 	}
 	shown = 1;
+	heartbeat = now_ms();
 	scpy(line, "open: frame ");
 	scat_hex(line, (u32)top);
 	scat(line, " w");
@@ -358,7 +399,8 @@ static int run_menu(int system_first) {
 	int act = 0;
 #ifdef MENU_SELFTEST
 	unsigned t_open = now_ms();
-	if (v.bright >= 0) {   /* brightness round trip: -20, read back, restore */
+	static int bright_done;
+	if (v.bright >= 0 && !bright_done++) {   /* brightness round trip: -20, read back, restore */
 		int b0 = v.bright;
 		set_bright(b0 - 20);
 		scpy(line, "selftest: brightness ");
@@ -372,11 +414,26 @@ static int run_menu(int system_first) {
 		set_bright(b0);
 	}
 #endif
+	int frames = 0;
 	while (!act) {
 		sceDisplayWaitVblankStart();
+		heartbeat = now_ms();
+		if (rescued) { act = ACT_RESUME; logs("menu: watchdog rescued, closing"); break; }
 		u32 b = pad_now(), pr = b & ~last;
 		unsigned t = now_ms();
 		int dirty = 0;
+		/* still ours on top? (log + put it back if anything replaced it) */
+		if (++frames % 30 == 0 && linked((void *)sceDisplay_driver_5B5AEFAD)) {
+			void *tp = 0; int w = 0, f = 0, sy = 0;
+			sceDisplay_driver_5B5AEFAD(0, &tp, &w, &f, &sy);
+			if (((u32)tp & 0x1FFFFFFF) != ((u32)ov_show & 0x1FFFFFFF)) {
+				scpy(line, "menu: priority 0 frame was ");
+				scat_hex(line, (u32)tp);
+				scat(line, ", set again");
+				logs(line);
+				sceDisplaySetFrameBufferInternal(0, ov_show, OV_STRIDE, FMT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+			}
+		}
 		/* left/right auto-repeat on the brightness row */
 		if (b & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
 			if (pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) t_rep = t + 350;
@@ -421,14 +478,17 @@ static int run_menu(int system_first) {
 				}
 			}
 		}
-		if (t - t_status >= 500) {
+		if (t - t_status >= 1000) {
 			t_status = t;
-			refresh_status(&v);
-			dirty = 1;
+			tick_clock(&v, h0, m0, t_opened);
 		}
-		if (dirty && !act) {
-			ui_draw(ov_draw, &v);
+		(void)dirty;
+		/* redraw only when something on the panel changed, off-screen first */
+		if (!act && memcmp_(&v, &drawn, sizeof v)) {
+			ui_draw_panel(panel_buf, &v);
+			ui_blit_panel(ov_draw, panel_buf);
 			ov_flush();
+			drawn = v;
 		}
 	}
 	return act;
@@ -440,7 +500,38 @@ static void finish(int wait_buttons) {
 	close_overlay();
 	if (wait_buttons) wait_release(USER_BUTTONS, 10000);
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+	int n = nsusp;
 	resume_game();
+	in_menu = 0;
+	char line[48] = "close: resumed ";
+	scat_int(line, n);
+	scat(line, rescued ? " threads (after watchdog)" : " threads");
+	logs(line);
+	rescued = 0;
+}
+
+/* watchdog: if the menu thread stops ticking for 3 s while the game is paused (blocked on a lock a suspended
+ * game thread holds), resume the game and give HOME back to the system for good */
+static volatile int home_disabled_for_good;
+#ifdef MENU_SELFTEST
+static const int getenv_chord = 0;   /* set to 1 to test the Select+L injection (changes the AGS screen mode) */
+#endif
+static int watchdog_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	for (;;) {
+		sceKernelDelayThread(500000);
+		if (in_menu && paused && now_ms() - heartbeat > 3000) {
+			rescued = 1;
+			home_disabled_for_good = 1;
+			resume_game();
+			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+			sceDisplaySetFrameBufferInternal(0, 0, OV_STRIDE, 0, PSP_DISPLAY_SETBUF_NEXTFRAME);
+			shown = 0;
+			sceImposeSetHomePopup(1);
+			logs("watchdog: menu thread stuck 3 s -> game resumed, HOME back to the system");
+		}
+	}
+	return 0;
 }
 
 /* the AGS player's Select+L chord: Select held, then L, then both released (250 ms steps: AGS games can
@@ -587,7 +678,7 @@ static int main_thread(SceSize args, void *argp) {
 			}
 		}
 		log_flush();
-		if (!armed) continue;
+		if (!armed || home_disabled_for_good) continue;
 
 		if (handover) {
 			/* the system dialog has HOME now; take it back once the dialog is done */
@@ -596,6 +687,7 @@ static int main_thread(SceSize args, void *argp) {
 			if (handover_released && (pr & PSP_CTRL_HOME)) { done = 1; ignore_home = 1; }
 			if (done) {
 				handover = 0;
+				logs("handover: done, HOME is ours again");
 				popup(0);
 				if (b & PSP_CTRL_HOME) ignore_home = 1;
 			}
@@ -606,29 +698,31 @@ static int main_thread(SceSize args, void *argp) {
 			if (sceImposeGetHomePopup() != 0) popup(0);
 		}
 		if (ignore_home) {
-			if (!(b & PSP_CTRL_HOME)) ignore_home = 0;
+			if (!(b & PSP_CTRL_HOME)) { ignore_home = 0; logs("home: released (ignored press over)"); }
 			continue;
 		}
 
 		int open = 0, system_first = 0;
 #ifdef MENU_SELFTEST
-		static int selftest_done;
-		if (!selftest_done && t - t_start > 12000) { selftest_done = 1; open = 1; logs("selftest: opening the menu"); }
+		static int selftest_n;   /* three open/close rounds: 12 s, 22 s, 32 s after start */
+		if (selftest_n < 3 && t - t_start > 12000u + 10000u * selftest_n) { selftest_n++; open = 1; logs("selftest: opening the menu"); }
 #endif
-		if (pr & PSP_CTRL_HOME) { home_down = 1; t_home = t; }
+		if (pr & PSP_CTRL_HOME) { home_down = 1; t_home = t; logs("home: down"); }
 		else if (home_down && !(b & PSP_CTRL_HOME)) { home_down = 0; open = 1; }
-		else if (home_down && t - t_home >= HOLD_MS) { home_down = 0; open = 1; system_first = 1; }
+		else if (home_down && t - t_home >= HOLD_MS) { home_down = 0; open = 1; system_first = 1; logs("home: held 1 s"); }
 		if (!open) continue;
 		log_flush();
 
 		int act = run_menu(system_first);
 		if (act == ACT_FAIL) {
 			if (paused || shown || ov_block >= 0) finish(0);
+			in_menu = 0;
 			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
 			popup(1);
 			handover = 1;
 			handover_released = 0;
 			t_handover = t;
+			logs("handover: menu failed, HOME to the system");
 			log_flush();
 			continue;
 		}
@@ -641,12 +735,13 @@ static int main_thread(SceSize args, void *argp) {
 			handover = 1;
 			handover_released = 0;
 			t_handover = now_ms();
+			logs("handover: system dialog");
 		} else {
 			finish(1);
 #ifdef MENU_SELFTEST
-			if (act == ACT_RESUME) { inject_screen_chord(); logs("selftest: Select+L chord sent"); }
+			if (act == ACT_RESUME && getenv_chord) { inject_screen_chord(); logs("selftest: Select+L chord sent"); }
 #endif
-			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) ignore_home = 1;
+			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) { ignore_home = 1; logs("home: still held after close"); }
 			if (act == ACT_SCREEN) inject_screen_chord();
 			else if (act == ACT_BACK) back_to_pspurp();
 			else if (act == ACT_SLEEP) {
@@ -666,6 +761,8 @@ int module_start(SceSize args, void *argp) {
 	if (sceKernelInitKeyConfig() != PSP_INIT_KEYCONFIG_GAME) return 0;   /* never in the XMB / POPS */
 	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	SceUID wd = sceKernelCreateThread("PspurpMenuWd", watchdog_thread, 0x0F, 0x1000, 0, NULL);
+	if (wd >= 0) sceKernelStartThread(wd, 0, NULL);
 	return 0;
 }
 

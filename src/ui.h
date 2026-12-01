@@ -36,6 +36,17 @@ int ui_step(const MenuView *v, int dir);
 /* copy the game's frame (any format, any stride >= 480) into the 565 overlay, darkened.
  * src NULL = no game frame (fill dark). */
 void ui_copy_frame(uint16_t *dst, const void *src, int src_stride, int src_fmt);
+/* the panel rectangle (border included) */
+#define PANEL_X 86
+#define PANEL_Y 34
+#define PANEL_W 308
+#define PANEL_H 204
+#define PANEL_BYTES (PANEL_W * PANEL_H * 2)
+
+/* draw the panel into a PANEL_W x PANEL_H scratch buffer, then copy it onto the overlay in one pass (drawing
+ * straight onto the shown overlay lets the display catch a half-drawn panel = flicker) */
+void ui_draw_panel(uint16_t *panel, const MenuView *v);
+void ui_blit_panel(uint16_t *ov, const uint16_t *panel);
 /* draw the panel (only the panel area is touched) */
 void ui_draw(uint16_t *dst, const MenuView *v);
 

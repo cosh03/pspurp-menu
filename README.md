@@ -24,13 +24,16 @@ Holding HOME for 1 s opens the menu directly in the "Press HOME for the system m
 - **Pause.** Every running user-mode thread (attr USER) is suspended, except threads named psplink*. Threads the game had already suspended are left as they are. All 16 user buttons are masked with `sceCtrlSetButtonIntercept(0xFFFF, IGNORE)`.
   - On close the mask stays until every button is released, so the Cross that chose "Resume" never reaches the game. Then the threads are resumed.
   - No file I/O happens while the game is paused, because a suspended thread may hold the Memory Stick lock.
+  - No power, impose or RTC calls happen while the game is paused either, because a suspended game thread may hold those locks too. Battery and volume are read just before pausing, and the clock advances from the system timer.
+  - **Watchdog.** A second kernel thread watches the menu thread. If the menu thread stops ticking for 3 s while the game is paused (it is blocked on a lock), the watchdog resumes the game, removes the overlay and hands HOME back to the system until the next game start.
 - **Drawing.**
   - The displayed frame is read via `sceDisplayGetFrameBuf`, in any of the four formats (565 / 5551 / 4444 / 8888, any stride).
   - It is copied and darkened into our own 512x272 RGB565 buffer (272 KB, from partition 1, else 2). The panel is drawn on that copy with an 8x8 font (the PSPSDK debug font).
-  - The copy is shown with `sceDisplaySetFrameBufferInternal(0, ...)`, display priority 0, above the game.
+  - The copy is shown with `sceDisplaySetFrameBufferInternal(0, ...)`, display priority 0, above the game. Every 30 frames the plugin checks that priority 0 still shows our buffer; if not, it logs that and sets it again.
+  - The panel is drawn off-screen into its own buffer, then copied onto the overlay in one pass, and only when something on it changed. Drawing straight onto the shown buffer let the display catch a half-drawn panel, which made it flicker; the first hardware test showed this.
   - On close, priority 0 is cleared and the game's own framebuffer shows again. It was never written to, so the screen is restored exactly. This also works with no game frame at all (PSPLink): the background is just dark.
 - **Failure means HOME goes to the system.** At start, every import HOME handling needs is checked. A kernel stub the loader linked is a `j` instruction; if a stub is not linked, the plugin never touches HOME and logs it. If the overlay memory or the display call fails, the popup goes back on and the next HOME press reaches the system dialog.
-- **Log.** `<dev>:/PSP/PSPURP/menu.log` is rewritten at every game start.
+- **Log.** `<dev>:/PSP/PSPURP/menu.log` is rewritten at every game start. Every state transition is logged there, written once the game is running again, with time stamps in tenths of a second. The same lines go live to PSPLink's shell through `Kprintf`.
 - **Storage (`<dev>`).** The game's own device (ms0:/ef0:), else the device that has `PSP/GAME/PSPURP/EBOOT.PBP`, else the one that has `PSP/`. This covers the PSP Go's ef0:.
 
 ### Screen mode: chord injection, not a shared flag
@@ -43,7 +46,7 @@ A shared-memory flag would need new code and a new build of every player, plus a
 
 - `./sync.sh` (laptop) rsyncs to moonfall, builds there, and fetches `pspurp_menu.prx` + `pspurp_menu_selftest.prx` + `out/` renders.
 - `tests/run.sh` runs on moonfall: a native gcc + ASan/UBSan build of `ui.c`. It checks every pixel format, the item order and config parsing, and writes PNG renders to `out/`.
-- `pspurp_menu_selftest.prx` is the same plugin built with `-DMENU_SELFTEST`. It opens the menu by itself 12 s after start, does a brightness round trip (-20, read back, restore), moves to the Brightness row and resumes after 5 s.
+- `pspurp_menu_selftest.prx` is the same plugin built with `-DMENU_SELFTEST`. It opens the menu by itself three times, at 12 s, 22 s and 32 s after start. The first time it does a brightness round trip (-20, read back, restore). Each time it moves to the Brightness row and resumes after 5 s.
 - **Hardware test over PSPLink.** Use `ldstart host0:/pspurp_menu_selftest.prx` from pspsh after a `reset`, then run a game with `NORESET=1 run-ags.sh`. Afterwards, `cp ms0:/PSP/PSPURP/menu.log host0:/menu.log`.
 - **PPSSPP** can't run kernel plugins inside games: it has no PRO/ARK plugin loading, and none of the `*_driver` / `SystemCtrlForKernel` imports.
 

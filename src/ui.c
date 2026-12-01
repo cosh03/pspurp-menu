@@ -21,13 +21,18 @@ static const uint16_t C_SHADOW = RGB(0, 0, 0);
 static const uint16_t C_BAR_BG = RGB(44, 44, 62);
 static const uint16_t C_WARN = RGB(255, 170, 90);
 
+/* target surface: full overlay (stride 512, origin 0,0) or the panel scratch buffer (origin = panel corner) */
+static int g_stride = OV_STRIDE, g_ox, g_oy, g_w = SCR_W, g_h = SCR_H;
+
 static void fill(uint16_t *d, int x, int y, int w, int h, uint16_t c) {
+	x -= g_ox;
+	y -= g_oy;
 	if (x < 0) { w += x; x = 0; }
 	if (y < 0) { h += y; y = 0; }
-	if (x + w > SCR_W) w = SCR_W - x;
-	if (y + h > SCR_H) h = SCR_H - y;
+	if (x + w > g_w) w = g_w - x;
+	if (y + h > g_h) h = g_h - y;
 	for (int j = 0; j < h; j++) {
-		uint16_t *p = d + (y + j) * OV_STRIDE + x;
+		uint16_t *p = d + (y + j) * g_stride + x;
 		for (int i = 0; i < w; i++) p[i] = c;
 	}
 }
@@ -123,7 +128,7 @@ static const char *label(const MenuView *v, int item) {
 	}
 }
 
-void ui_draw(uint16_t *d, const MenuView *v) {
+static void draw(uint16_t *d, const MenuView *v) {
 	char buf[64], *p;
 	fill(d, PX - 2, PY - 2, PW + 4, PH + 4, C_EDGE);
 	fill(d, PX, PY, PW, PH, C_BG);
@@ -220,4 +225,23 @@ int cfg_get_int(const char *t, const char *key, int def) {
 		while (*p && *p != '\n') p++;
 	}
 	return def;
+}
+
+void ui_draw(uint16_t *d, const MenuView *v) {
+	g_stride = OV_STRIDE; g_ox = g_oy = 0; g_w = SCR_W; g_h = SCR_H;
+	draw(d, v);
+}
+
+void ui_draw_panel(uint16_t *panel, const MenuView *v) {
+	g_stride = PANEL_W; g_ox = PANEL_X; g_oy = PANEL_Y; g_w = PANEL_W; g_h = PANEL_H;
+	draw(panel, v);
+	g_stride = OV_STRIDE; g_ox = g_oy = 0; g_w = SCR_W; g_h = SCR_H;
+}
+
+void ui_blit_panel(uint16_t *ov, const uint16_t *panel) {
+	for (int y = 0; y < PANEL_H; y++) {
+		uint16_t *o = ov + (PANEL_Y + y) * OV_STRIDE + PANEL_X;
+		const uint16_t *s = panel + y * PANEL_W;
+		for (int x = 0; x < PANEL_W; x++) o[x] = s[x];
+	}
 }
