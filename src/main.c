@@ -1133,12 +1133,15 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
  * launcher loads its own), so pspsh / host0: / the remote input work in the players too. argv[0] = PSPLink's
  * EBOOT: PSPLink finds its folder and `reset` restarts plain PSPLink; argv[2] "pspurp": sceKernelExitGame is not
  * hooked (our fork), so quitting a game still goes to the XMB. */
+static void owner_log(const char *what) { char l[48] = "owner: "; scat(l, what); logs(l); }
+
 static void dev_psplink(void) {
 	char p[80], prx[80], args[96];
 	scpy(p, root);
 	scat(p, "/PSP/GAME/PSPURP/dev.txt");
 	if (!exists(p)) return;
 	dev_mode = 1;
+	pspurp_remote_set_log(owner_log);   /* owner start/stop in menu.log (the status file is the game's) */
 	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/")) {
 		pspurp_remote_start(1);
 		return;

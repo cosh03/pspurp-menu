@@ -1,6 +1,6 @@
 /* PSPURP remote input for the developer "PC control" mode. MIT.
  * Canonical copy: pspurp-launcher/src/pspurp_remote.{c,h}. Copies: pspurp-menu/src, ags-psp
- * Engine/platform/psp, lovewrap-psp native/src. Keep them identical.
+ * Engine/platform/psp, lovewrap-psp native/src, fake08-psp platform/psp/source. Keep them identical.
  *
  * Only when the stick has PSP/GAME/PSPURP/dev.txt (developer mode) AND PSPLink's usbhostfs is loaded
  * (host0:): a small thread reads host0:/pspurp-input at most every 50 ms (every 1 s while host0: is
@@ -9,12 +9,26 @@
  *     <seq> press <buttons hex> <lx|-1> <ly|-1> <ms>
  *     <seq> launch <game id>
  * A seq not seen before starts the command; a press lasts <ms> from when the PSP first read it.
+ *
+ * Owner detection: apply() looks at the HARDWARE pad (before the remote buttons are ORed in). A real press or a
+ * stick movement past the dead zone is the owner. The poller then rewrites host0:/pspurp-owner (at most every
+ * 500 ms while the owner keeps playing), so its modification time on the PC = the owner's last input (laptop
+ * clock; psplink-host/owner.sh reads it), and host0:/pspurp-status ("game=<id> remote=<0|1> owner=<0|1>
+ * writer=<who>", rewritten only when it changes). "owner: start" / "owner: stop" (10 s without input) go to the
+ * player's lastrun.log (lr_line, when linked) or to the hook set with pspurp_remote_set_log.
  * No libc: the menu plugin is a kernel module. */
 #include "pspurp_remote.h"
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
 
+#ifdef __cplusplus
+extern "C" {   /* fake08 compiles this file as C++ */
+#endif
 int sceUsbGetState(void);   /* sceUsb (user) / sceUsb_driver (kernel): link -lpspusb or -lpspusb_driver */
+void lr_line(const char *key, const char *value) __attribute__((weak));   /* players' lastrun.log */
+#ifdef __cplusplus
+}
+#endif
 
 static volatile int started, active, paused;
 static volatile unsigned r_mask;
@@ -25,6 +39,25 @@ static char launch_id[48];
 static volatile int launch_pending;
 
 static unsigned long long now_us(void) { return sceKernelGetSystemTimeWide(); }
+
+/* owner (hardware) input */
+#define OWNER_IDLE_US 10000000ULL
+#define OWNER_DEADZONE 40
+static volatile unsigned long long owner_last;   /* last real press / stick movement, 0 = none yet */
+static volatile unsigned owner_count;            /* bumps with every owner input (poller writes when it changed) */
+static int owner_on;
+static char game_id[48] = "", writer[24] = "";
+static void (*log_hook)(const char *);
+static void owner_log(const char *what) {
+	if (log_hook) log_hook(what);
+	else if (lr_line) lr_line("owner", what);
+}
+static void scopy(char *d, const char *s, int len) { int n = 0; while (s && s[n] && n < len - 1) { d[n] = s[n]; n++; } d[n] = 0; }
+void pspurp_remote_set_game(const char *id, const char *who) { scopy(game_id, id, sizeof game_id); scopy(writer, who, sizeof writer); }
+void pspurp_remote_set_log(void (*fn)(const char *)) { log_hook = fn; }
+unsigned pspurp_remote_owner_ms(void) {
+	return owner_last ? (unsigned)(now_us() - owner_last) / 1000 : 0xFFFFFFFF;
+}
 
 static const char *skip_sp(const char *p) { while (*p == ' ' || *p == '\t') p++; return p; }
 static const char *word(const char *p, char *out, int len) {
@@ -88,11 +121,54 @@ static int link_ready(void) {
 	return now_us() - up_since >= 1500000;
 }
 
+static void put(const char *path, const char *text) {
+	SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+	if (fd < 0) return;
+	int n = 0;
+	while (text[n]) n++;
+	sceIoWrite(fd, text, n);
+	sceIoClose(fd);
+}
+static char *cat(char *d, const char *s) { while (*s) *d++ = *s++; *d = 0; return d; }
+static char *cat_u(char *d, unsigned v) { char t[12]; int n = 0; do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); while (n) *d++ = t[--n]; *d = 0; return d; }
+
+/* host0:/pspurp-owner on owner input (<= every 500 ms), host0:/pspurp-status when it changes */
+static void status_write(void) {
+	static unsigned written_count, t_owner;
+	static char last_status[160];
+	unsigned t = (unsigned)now_us() / 1000;   /* 32-bit: no 64-bit division in the kernel plugin */
+	if (owner_count != written_count && t - t_owner >= 500) {
+		char b[32];
+		cat(cat_u(cat(b, "owner "), owner_count), "\n");
+		put("host0:/pspurp-owner", b);
+		written_count = owner_count;
+		t_owner = t;
+	}
+	if (!game_id[0]) return;   /* the menu plugin only reports owner input; the game / launcher writes the status */
+	char st[160], *p = st;
+	p = cat(p, "game=");
+	p = cat(p, game_id[0] ? game_id : "-");
+	p = cat(p, " remote=");
+	p = cat(p, r_until && now_us() < r_until ? "1" : "0");
+	p = cat(p, " owner=");
+	p = cat(p, owner_on ? "1" : "0");
+	p = cat(p, " writer=");
+	p = cat(p, writer[0] ? writer : "-");
+	cat(p, "\n");
+	int same = 1;
+	for (int i = 0; i < (int)sizeof st && same; i++) { if (st[i] != last_status[i]) same = 0; if (!st[i]) break; }
+	if (!same) {
+		put("host0:/pspurp-status", st);
+		for (int i = 0; i < (int)sizeof st; i++) { last_status[i] = st[i]; if (!st[i]) break; }
+	}
+}
+
 static int poller(SceSize args, void *argp) {
 	static char buf[512];
 	for (;;) {
 		if (paused) { sceKernelDelayThread(200000); continue; }
 		if (!link_ready()) { sceKernelDelayThread(200000); continue; }
+		status_write();
 		SceUID fd = sceIoOpen("host0:/pspurp-input", PSP_O_RDONLY, 0);
 		if (fd < 0) {
 			/* 0x80020321: no host0: device (PSPLink not loaded yet) */
@@ -143,9 +219,25 @@ unsigned pspurp_remote_buttons(void) {
 	return r_mask;
 }
 
+static void owner_check(const SceCtrlData *pad) {
+	unsigned long long t = now_us();
+	int dx = (int)pad->Lx - 128, dy = (int)pad->Ly - 128;
+	int input = (pad->Buttons & 0xF3F9) || dx > OWNER_DEADZONE || dx < -OWNER_DEADZONE || dy > OWNER_DEADZONE || dy < -OWNER_DEADZONE;
+	if (input) {
+		owner_last = t;
+		owner_count++;
+		if (!owner_on) { owner_on = 1; owner_log("start"); }
+	} else if (owner_on && t - owner_last >= OWNER_IDLE_US) {
+		owner_on = 0;
+		owner_log("stop (10 s idle)");
+	}
+}
+
 void pspurp_remote_apply(SceCtrlData *pad) {
 	if (!started) pspurp_remote_start(0);
-	if (!active || !r_until) return;
+	if (!active) return;
+	owner_check(pad);   /* the hardware state, before anything from the PC is added */
+	if (!r_until) return;
 	if (now_us() >= r_until) { r_mask = 0; r_until = 0; return; }
 	pad->Buttons |= r_mask;
 	if (r_lx >= 0) pad->Lx = (unsigned char)(r_lx > 255 ? 255 : r_lx);
