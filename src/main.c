@@ -773,13 +773,7 @@ static void load_editor(void) {
 	ce->has_actions_file = read_into(p, ce->actions, CE_ACTIONS_MAX) > 0;
 	scpy(p, game_dir);
 	scat(p, "/controls-auto.cfg");
-	if (read_into(p, ce->out, CE_OUT_MAX) > 0 && pspurp_controls_parse(&ce->autoc, ce->out, 0) > 0) {
-		pspurp_controls *a = &ce->autoc;
-		ce->has_auto = 1;
-		a->source = PCTL_SRC_GAME;
-		if (!a->engine[0]) scpy(a->engine, ce->engine);
-		if (a->preset[0]) pspurp_controls_fill(a, a->preset, ce->presets[0] ? ce->presets : 0);
-	}
+	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_auto(ce, ce->out);
 	scpy(p, game_dir);
 	scat(p, "/controls-seen.txt");
 	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_seen(ce, ce->out);

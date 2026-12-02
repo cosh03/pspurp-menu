@@ -1,5 +1,5 @@
-/* PSPURP menu: in-game controls editor, see ctl_edit.h. Pure C, no libc. */
-#include "ctl_edit.h"
+/* PSPURP controls editor model, see pspurp_ctl_edit.h. Pure C, no libc. Canonical copy in pspurp-launcher. */
+#include "pspurp_ctl_edit.h"
 
 #define B_UP 0x10
 #define B_RIGHT 0x20
@@ -168,6 +168,18 @@ void ce_set_rmp(CtlEdit *e, const char *t) {
 		while (ls < le) e->rmp[e->n_rmp][n++] = *ls++;
 		e->rmp[e->n_rmp++][n] = 0;
 	}
+}
+
+int ce_set_auto(CtlEdit *e, const char *text) {
+	pspurp_controls *a = &e->autoc;
+	pspurp_controls_clear(a);
+	e->has_auto = 0;
+	if (!text || pspurp_controls_parse(a, text, 0) <= 0) return 0;
+	e->has_auto = 1;
+	a->source = PCTL_SRC_GAME;
+	if (!a->engine[0]) pctl_copy(a->engine, e->engine, sizeof a->engine);
+	if (a->preset[0]) pspurp_controls_fill(a, a->preset, e->presets[0] ? e->presets : 0);
+	return 1;
 }
 
 void ce_init(CtlEdit *e, pspurp_controls *c) {

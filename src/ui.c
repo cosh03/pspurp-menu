@@ -319,7 +319,7 @@ void ui_blit_panel(uint16_t *ov, const uint16_t *panel) {
 	}
 }
 
-/* ---- Controls page: the in-game editor (ctl_edit.c) on a pixel PSP ------------------------------------------ */
+/* ---- Controls page: the in-game editor (pspurp_ctl_edit.c) on a pixel PSP ------------------------------------------ */
 
 static const pspurp_controls *g_ctl;
 static const CtlEdit *g_ed;

@@ -1,6 +1,6 @@
 # PSPURP menu: kernel PRX for PRO / ARK-4 (built on the build host: ./build.sh)
 TARGET = pspurp_menu
-OBJS = src/main.o src/ui.o src/ctl_edit.o src/font8x8.o src/icons.o src/exports.o src/pspurp_remote.o src/pspurp_controls.o
+OBJS = src/main.o src/ui.o src/pspurp_ctl_edit.o src/font8x8.o src/icons.o src/exports.o src/pspurp_remote.o src/pspurp_controls.o
 
 BUILD_PRX = 1
 USE_KERNEL_LIBS = 1

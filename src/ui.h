@@ -4,7 +4,7 @@
 #define PSPURP_MENU_UI_H
 
 #include <stdint.h>
-#include "ctl_edit.h"
+#include "pspurp_ctl_edit.h"
 
 /* a middle dot in MenuView text */
 #define UI_DOT '\x01'

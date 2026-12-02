@@ -1,6 +1,10 @@
-/* PSPURP menu: the in-game controls editor (Controls page). Pure C, no PSP calls, no libc: main.c reads the card
- * files into a CtlEdit before the game is paused, the editor changes the mapping in memory, and main.c writes
- * controls.cfg / presets.cfg / .rmp after the game runs again. The CtlEdit lives in the overlay allocation. */
+/* PSPURP controls editor model: the Controls page of the HOME menu (in-game) and of the launcher (game details).
+ * Canonical copy: pspurp-launcher/src/pspurp_ctl_edit.{c,h}; identical copy in pspurp-menu/src. Keep them identical.
+ * Pure C, no PSP calls, no libc, no big stack buffers (the menu is a kernel module with a small stack): the caller
+ * reads the card files into a CtlEdit (presets.cfg, actions-<engine>.txt; ce_set_auto / ce_set_seen / ce_set_rmp
+ * for the game's files), ce_init, feeds key presses to ce_key, draws from the state, and writes controls.cfg
+ * (pspurp_controls_format), presets.cfg (e->presets when e->saved_preset) and the .rmp files (ce_rmp_text) with
+ * pspurp_controls_write_file. The menu keeps its CtlEdit in the overlay allocation, the launcher in a static. */
 #ifndef PSPURP_CTL_EDIT_H
 #define PSPURP_CTL_EDIT_H
 
@@ -56,6 +60,9 @@ void ce_init(CtlEdit *e, pspurp_controls *c);
 /* parse a "key per line" text (controls-seen.txt) / "path per line" text (controls-rmp.txt) into e */
 void ce_set_seen(CtlEdit *e, const char *text);
 void ce_set_rmp(CtlEdit *e, const char *text);
+/* parse games/<id>/controls-auto.cfg text into e->autoc (filled from its preset; call after e->engine and
+ * e->presets are set); returns e->has_auto */
+int ce_set_auto(CtlEdit *e, const char *text);
 /* one press (PSP_CTRL_* bits of the newly pressed buttons) -> CE_* */
 int ce_key(CtlEdit *e, unsigned pressed);
 /* list rows: label of entry k, 1 if it is (part of) the button's current value; returns 0 past the end */
