@@ -1,3 +1,5 @@
+<p align="center"><a href="https://github.com/cosh03/pspurp"><img src="https://raw.githubusercontent.com/cosh03/pspurp/main/assets/brand/pspurp-logo-horizontal-2x.png" width="568" alt="PSPURP – PSP Ultimate Revival Project"></a></p>
+
 # PSPURP – HOME Menu Plugin (PRO / ARK CFW)
 
 **An in-game HOME menu for custom firmware PSPs: volume, brightness, sleep, screen mode and "Back to PSPURP" in
