@@ -143,4 +143,4 @@ other buttons navigate it. No dev.txt: nothing of this runs (one stat at start).
 
 ## License
 
-MIT – see [LICENSE](LICENSE).
+MIT – see [LICENSE](LICENSE). Copyright (c) 2026 PSPURP contributors.
