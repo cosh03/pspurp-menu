@@ -1,4 +1,11 @@
-# PSPURP menu
+# PSPURP – HOME Menu Plugin (PRO / ARK CFW)
+
+**An in-game HOME menu for custom firmware PSPs: volume, brightness, sleep, screen mode and "Back to PSPURP" in
+every game. A PRO / ARK-4 / ARK-5 game plugin (kernel PRX) for PSP homebrew and retail games.**
+
+Website: https://pspurp.quire-studio.com · App: [cosh03/pspurp](https://github.com/cosh03/pspurp)
+
+## What it is
 
 A PRO / ARK-4 **game plugin** (kernel PRX, `pspurp_menu.prx`). In every game, HOME opens the PSPURP menu instead of
 the system "Quit the game?" dialog. The XMB/VSH never loads it.
@@ -29,6 +36,39 @@ Its items:
 Holding HOME for 1 s does the same without opening our menu. Every handover step is logged with the display layers, the button intercept and the popup state.
 
 If no sign of the dialog appears within 1 s of that press, HOME is ours again. Signs of the dialog are impose masking the game's buttons, or a display layer changing. Otherwise HOME comes back after Circle, Cross or HOME, or after 60 s. No game thread is ever paused during a handover.
+
+## Part of PSPURP
+
+PSPURP (PSP Ultimate Revival Project) turns a custom-firmware PSP into a home for indie and retro games: the
+desktop app imports games, converts them for the PSP and syncs them to the Memory Stick; the PSP side is a cover
+launcher plus one player per engine. Website: **https://pspurp.quire-studio.com**
+
+| Component | Repo |
+|---|---|
+| Desktop app (Windows/Linux) | [cosh03/pspurp](https://github.com/cosh03/pspurp) |
+| PSP cover launcher | [cosh03/pspurp-launcher](https://github.com/cosh03/pspurp-launcher) |
+| HOME-menu plugin (PRO/ARK) | [cosh03/pspurp-menu](https://github.com/cosh03/pspurp-menu) |
+| RPG Maker 2000/2003 (EasyRPG Player fork) | [cosh03/Player, branch psp-pspurp](https://github.com/cosh03/Player/tree/psp-pspurp) |
+| PICO-8 (FAKE-08 fork) | [cosh03/fake-08, branch psp](https://github.com/cosh03/fake-08/tree/psp) |
+| TIC-80 | [cosh03/pspurp-tic80](https://github.com/cosh03/pspurp-tic80) |
+| LÖVE (love2d) | [cosh03/pspurp-love](https://github.com/cosh03/pspurp-love) |
+| Bitsy | [cosh03/pspurp-bitsy](https://github.com/cosh03/pspurp-bitsy) |
+| Adventure Game Studio (AGS fork) | [cosh03/pspurp-ags, branch psp](https://github.com/cosh03/pspurp-ags/tree/psp) |
+| GBA/GB/GBC/NES via RetroArch | [cosh03/pspurp-retro](https://github.com/cosh03/pspurp-retro) |
+| PSPLink fork (USB debugging) | [cosh03/psplinkusb, branch pspurp](https://github.com/cosh03/psplinkusb/tree/pspurp) |
+| Community backend | [cosh03/pspurp-community](https://github.com/cosh03/pspurp-community) |
+
+Most people never build this repo themselves: the [PSPURP app](https://github.com/cosh03/pspurp/releases) ships a
+tested binary and installs it on the Memory Stick.
+
+## Status and compatibility
+
+- **Real hardware:** developed and used on a PSP Street E1000 with PRO CFW (Infinity); menu, volume, brightness,
+  sleep, Back to PSPURP and the System-menu handover are hardware-tested there. Other models get a safe default
+  brightness floor until measured. ARK-4/5 install lines are documented but less tested than PRO.
+- **PPSSPP** cannot load kernel plugins inside games, so testing is host renders + real hardware (PSPLink).
+- If any kernel import it needs is missing, the plugin leaves HOME to the system: worst case you get the normal
+  "Quit the game?" dialog.
 
 ## In the XMB
 
@@ -64,8 +104,10 @@ A shared-memory flag would need new code and a new build of every player, plus a
 
 ## Build and test
 
-- `./sync.sh` (laptop) rsyncs to moonfall, builds there, and fetches `pspurp_menu.prx` + `pspurp_menu_selftest.prx` + `out/` renders.
-- `tests/run.sh` runs on moonfall: a native gcc + ASan/UBSan build of `ui.c`. It checks every pixel format, the item order and config parsing, and writes PNG renders to `out/`.
+Requirements: the [pspdev toolchain](https://github.com/pspdev/pspdev) and Python 3.
+
+- `./build.sh` builds `pspurp_menu.prx` and `pspurp_menu_selftest.prx` with the pspdev toolchain. `./sync.sh` is the maintainer's wrapper that builds on a separate Linux build host and fetches the PRX files + `out/` renders.
+- `tests/run.sh` runs on any Linux box with gcc: a native gcc + ASan/UBSan build of `ui.c`. It checks every pixel format, the item order and config parsing, and writes PNG renders to `out/`.
 - `pspurp_menu_selftest.prx` is the same plugin built with `-DMENU_SELFTEST`. It opens the menu by itself three times, at 12 s, 22 s and 32 s after start. The first time it does a brightness round trip (-20, read back, restore). Each time it moves to the Brightness row and resumes after 5 s.
 - **Hardware test over PSPLink.** Use `ldstart host0:/pspurp_menu_selftest.prx` from pspsh after a `reset`, then run a game with `NORESET=1 run-ags.sh`. Afterwards, `cp ms0:/PSP/PSPURP/menu.log host0:/menu.log`.
 - **PPSSPP** can't run kernel plugins inside games: it has no PRO/ARK plugin loading, and none of the `*_driver` / `SystemCtrlForKernel` imports.
@@ -81,7 +123,7 @@ A shared-memory flag would need new code and a new build of every player, plus a
 With `<dev>:/PSP/GAME/PSPURP/dev.txt` on the card the plugin loads PSPLink (`PSP/GAME/PSPLINK/psplink.prx`,
 argv[0] = PSPLink's EBOOT, start dir host0:/) in every game except the launcher (which loads its own) and
 PSPLink itself, unless a module named PSPLINK is already there. It also runs the shared remote-input poller
-(`src/pspurp_remote.c`, canonical copy in pspurp-launcher): `press.sh home` on the laptop opens this menu,
+(`src/pspurp_remote.c`, canonical copy in pspurp-launcher): `press.sh home` on the PC opens this menu,
 other buttons navigate it. No dev.txt: nothing of this runs (one stat at start).
 
 ## Install (the PSPURP PC app does this at sync)
@@ -89,4 +131,16 @@ other buttons navigate it. No dev.txt: nothing of this runs (one stat at start).
 - PRO: `ms0:/SEPLUGINS/pspurp_menu.prx` plus the line `ms0:/SEPLUGINS/pspurp_menu.prx 1` in `SEPLUGINS/game.txt`.
 - ARK-4: the line `game, ms0:/SEPLUGINS/pspurp_menu.prx, on` in `SEPLUGINS/PLUGINS.TXT`.
 
-Licence: MIT. The font is the PSPSDK debug font (BSD).
+## Based on / credits
+
+- [pspdev / PSPSDK](https://github.com/pspdev/pspsdk) – toolchain and SDK (BSD). The 8x8 font is the PSPSDK
+  debug font (BSD).
+- Custom firmware plugin interfaces: PRO CFW and [ARK-4/5](https://github.com/PSP-Archive/ARK-4)
+  (`SystemCtrlForKernel`, `sctrlKernelLoadExecVSHWithApitype`).
+- Developer mode loads [PSPLink](https://github.com/cosh03/psplinkusb/tree/pspurp) (fork of
+  [pspdev/psplinkusb](https://github.com/pspdev/psplinkusb), BSD).
+- Colours from the shared PSPURP theme (`src/theme.h`, generated by the app repo's theme tool).
+
+## License
+
+MIT – see [LICENSE](LICENSE).
