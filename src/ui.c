@@ -4,6 +4,7 @@
 #include "icons.h"
 #include "theme.h"
 #include "pspurp_controls.h"
+#include "logo16.h"
 
 #define RGB(r, g, b) ((uint16_t)((((r) >> 3) & 31) | ((((g) >> 2) & 63) << 5) | ((((b) >> 3) & 31) << 11)))
 
@@ -165,7 +166,10 @@ static void draw(uint16_t *d, const MenuView *v) {
 	fill(d, PX, PY, PW, PH, C_BG);
 	fill(d, PX, PY, PW, 3, C_EDGE);
 
-	text(d, PX + 12, PY + 12, "PSPURP", 2, C_ACCENT);
+	for (int j = 0; j < 16; j++)   /* the PSPURP pixel phoenix, 1:1, next to the name */
+		for (int i = 0; i < 16; i++)
+			if (logo16_mask[j * 16 + i]) fill(d, PX + 12 + i, PY + 11 + j, 1, 1, logo16_px[j * 16 + i]);
+	text(d, PX + 33, PY + 12, "PSPURP", 2, C_ACCENT);
 	if (v->hour >= 0) {
 		p = buf;
 		if (v->hour < 10) *p++ = '0';
