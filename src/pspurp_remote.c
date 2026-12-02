@@ -81,8 +81,8 @@ static void parse_line(const char *p) {
 /* host0: only once PSPLink's usbhostfs has a live link: USB connection established (0x002) for 1.5 s in a
  * row. Opening host0: while PSPLink was still bringing its link up (state 0x221: cable in, not yet
  * established, e.g. right after restart-launcher.sh) powered the PSP off. */
+static unsigned long long up_since;   /* 0 = link not (yet) seen up; reset by a pause (sleep: the link restarts) */
 static int link_ready(void) {
-	static unsigned long long up_since;
 	if (!(sceUsbGetState() & 0x002)) { up_since = 0; return 0; }
 	if (!up_since) up_since = now_us();
 	return now_us() - up_since >= 1500000;
@@ -135,7 +135,7 @@ int pspurp_remote_start(int kernel) {
 }
 
 int pspurp_remote_active(void) { return active; }
-void pspurp_remote_pause(int p) { paused = p; }
+void pspurp_remote_pause(int p) { paused = p; if (p) up_since = 0; }
 
 unsigned pspurp_remote_buttons(void) {
 	if (!active || !r_mask) return 0;

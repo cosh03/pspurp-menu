@@ -29,6 +29,7 @@
 #include <systemctrl.h>
 #include <pspmodulemgr_kernel.h>
 #include "ui.h"
+#include <pspusb.h>
 #include "pspurp_remote.h"
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
@@ -366,15 +367,49 @@ static volatile int power_suspending, power_resumed;
 
 /* runs in our main thread while it waits with *CB; only sets flags and returns at once (no I/O, no logging) */
 static volatile int power_flags;
+
+/* ---- developer mode across sleep: PSPLink's USB link does not survive a suspend ----
+ * dev_mode = dev.txt exists. On suspend (if PSPLink is loaded) its USB function and drivers are stopped:
+ * usbhostfs deletes its semaphores/event flags, so every thread waiting in a host0: call (remote input,
+ * log writers) wakes with an error instead of hanging. After the resume (1 s later) the bus + usbhostfs
+ * driver are started and PID 0x1C9 activated again; pspsh / usbhostfs_pc reconnect, and the remote-input
+ * poller waits for the link to be up 1.5 s again. These are USB driver calls, no Memory Stick I/O. */
+#define HOSTFS_DRIVER "USBHostFSDriver"
+#define HOSTFS_PID 0x1C9
+static int dev_mode;
+static volatile int dev_usb_down, dev_usb_codes[3];
+static unsigned dev_resume_t;
+static void dev_usb_stop(void) {
+	if (!dev_mode || dev_usb_down || !linked((void *)sceKernelFindModuleByName) || !sceKernelFindModuleByName("PSPLINK")) return;
+	pspurp_remote_pause(1);
+	dev_usb_codes[0] = sceUsbDeactivate(HOSTFS_PID);
+	dev_usb_codes[1] = sceUsbStop(HOSTFS_DRIVER, 0, 0);
+	dev_usb_codes[2] = sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);
+	dev_usb_down = 1;
+}
+static void dev_usb_restart(void) {
+	char line[120] = "dev: sleep: link stopped ";
+	for (int i = 0; i < 3; i++) { scat_hex(line, (u32)dev_usb_codes[i]); scat(line, " "); }
+	scat(line, "/ restarted ");
+	scat_hex(line, (u32)sceUsbStart(PSP_USBBUS_DRIVERNAME, 0, 0));
+	scat(line, " ");
+	scat_hex(line, (u32)sceUsbStart(HOSTFS_DRIVER, 0, 0));
+	scat(line, " ");
+	scat_hex(line, (u32)sceUsbActivate(HOSTFS_PID));
+	dev_usb_down = 0;
+	logs(line);
+}
+
 static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
 	power_flags = flags;
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
 		power_suspending = 1;
 		power_quiet = 1;
+		dev_usb_stop();
 	}
 	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
-	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; }
+	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; dev_resume_t = now_ms(); }
 	return 0;
 }
 
@@ -1103,6 +1138,7 @@ static void dev_psplink(void) {
 	scpy(p, root);
 	scat(p, "/PSP/GAME/PSPURP/dev.txt");
 	if (!exists(p)) return;
+	dev_mode = 1;
 	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/")) {
 		pspurp_remote_start(1);
 		return;
@@ -1213,7 +1249,14 @@ static int main_thread(SceSize args, void *argp) {
 		if (power_quiet && !t_quiet_start) t_quiet_start = now_ms();
 		if (!power_quiet) t_quiet_start = 0;
 		if (power_quiet && t_quiet_end && now_ms() >= t_quiet_end) { power_quiet = 0; t_quiet_end = 0; }
-		pspurp_remote_pause(power_quiet);
+		/* developer mode: PSPLink's USB back 1 s after the wake (if the suspend callback came too late to
+		 * stop it, the stale link is stopped here first) */
+		if (dev_mode && dev_resume_t && now_ms() - dev_resume_t >= 1200) {
+			dev_resume_t = 0;
+			if (!dev_usb_down) dev_usb_stop();
+			if (dev_usb_down) dev_usb_restart();
+		}
+		pspurp_remote_pause(power_quiet || dev_usb_down);
 		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
 			power_quiet = 0;
 			logs("power: quiet timed out (no suspend happened)");
