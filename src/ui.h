@@ -4,6 +4,7 @@
 #define PSPURP_MENU_UI_H
 
 #include <stdint.h>
+#include "ctl_edit.h"
 
 /* a middle dot in MenuView text */
 #define UI_DOT '\x01'
@@ -16,7 +17,7 @@
 enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
 
 /* menu items; ITEM_SCREEN only shows for our AGS player, ITEM_MOUSE for our LÖVE player, ITEM_CONTROLS for any of
- * our players (the game's controls.cfg or the engine's default preset, read-only) */
+ * our players (the in-game controls editor) */
 enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_MOUSE, ITEM_CONTROLS, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM,
        ITEM_COUNT };
 /* pages */
@@ -40,13 +41,13 @@ typedef struct {
 	char screen_name[16];    /* current AGS screen mode ("" = unknown) */
 	int has_controls;        /* show "Controls" (ui_set_controls was given the mapping) */
 	int page;                /* PAGE_* */
-	int ctl_scroll;          /* Controls page: first content row shown */
+	int ctl_rev;             /* Controls page: bumped on every editor change (redraw) */
 } MenuView;
 
 /* the mapping the Controls page lists (a pspurp_controls *, NULL = none); kept by pointer, read at draw time */
 void ui_set_controls(const void *controls);
-/* Controls page: rows the content has, rows that fit, the largest ctl_scroll */
-int ui_ctl_max_scroll(void);
+/* the Controls page editor (NULL = none); kept by pointer, read at draw time */
+void ui_set_editor(const CtlEdit *e);
 
 /* the visible items in order, returns their count */
 int ui_items(const MenuView *v, int out[ITEM_COUNT]);

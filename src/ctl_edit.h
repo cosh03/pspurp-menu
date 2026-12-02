@@ -1,0 +1,68 @@
+/* PSPURP menu: the in-game controls editor (Controls page). Pure C, no PSP calls, no libc: main.c reads the card
+ * files into a CtlEdit before the game is paused, the editor changes the mapping in memory, and main.c writes
+ * controls.cfg / presets.cfg / .rmp after the game runs again. The CtlEdit lives in the overlay allocation. */
+#ifndef PSPURP_CTL_EDIT_H
+#define PSPURP_CTL_EDIT_H
+
+#include "pspurp_controls.h"
+
+#define CE_PRESETS_MAX 20480     /* card presets.cfg + room for one appended section */
+#define CE_ACTIONS_MAX 6144      /* actions-<engine>.txt */
+#define CE_MAX_ACTS 200
+#define CE_MAX_PRESETS 32
+#define CE_MAX_SEEN 12
+#define CE_MAX_RMP 4
+#define CE_OUT_MAX 4096
+#define CE_LIST_VIS 11           /* list rows the page shows */
+
+/* cursor: 0..PCTL_N-1 = a button on the map, then the rows below it */
+enum { CE_ROW_STICK = PCTL_N, CE_ROW_PRESET, CE_ROW_SAVE, CE_ROW_RESET, CE_ROW_SYSTEM, CE_CURSORS };
+enum { CE_LIST_NONE, CE_LIST_PICK, CE_LIST_SYSTEM };
+enum { CE_NONE, CE_CHANGED, CE_BACK };          /* ce_key results */
+#define CE_PICK_NOTHING (-1)                     /* pick[] entries: -1 Nothing, <= -2 seen key -(2+k), >= 0 action */
+
+typedef struct {
+	/* filled by the caller from the card (before pausing), then ce_init */
+	char engine[16];
+	char presets[CE_PRESETS_MAX];    /* card presets.cfg text ("" = none) */
+	int presets_len, presets_full;   /* full: the file did not fit -> no "Save as new preset" */
+	char actions[CE_ACTIONS_MAX];    /* actions file text, split in place by ce_init */
+	int has_actions_file;
+	pspurp_controls autoc;           /* games/<id>/controls-auto.cfg, filled from its preset */
+	int has_auto;
+	char seen_raw[16][25];           /* games/<id>/controls-seen.txt keys */
+	int n_seen_raw;
+	char rmp[CE_MAX_RMP][120];       /* games/<id>/controls-rmp.txt: card-relative .rmp paths */
+	int n_rmp;
+
+	/* editor state */
+	pspurp_controls *c;              /* the mapping being edited */
+	pspurp_controls tmp;             /* scratch (kernel threads have small stacks) */
+	int n_act;
+	unsigned short act_off[CE_MAX_ACTS], lab_off[CE_MAX_ACTS];
+	struct { char id[40]; char name[48]; } pl[CE_MAX_PRESETS];
+	int npl, pl_sel;
+	int seen[CE_MAX_SEEN], n_seen;   /* seen_raw keys no button sends */
+	int cur, last_btn;
+	int list, list_btn, list_sel, list_scroll, list_n;
+	short pick[1 + CE_MAX_SEEN + CE_MAX_ACTS];
+	int dirty_cfg, saved_preset, edits;
+	char msg[48];                    /* one-off footer message after an action */
+	char out[CE_OUT_MAX];            /* text written at close */
+} CtlEdit;
+
+/* parse the actions file (or build a small list from the engine's presets), list the presets, seen keys */
+void ce_init(CtlEdit *e, pspurp_controls *c);
+/* parse a "key per line" text (controls-seen.txt) / "path per line" text (controls-rmp.txt) into e */
+void ce_set_seen(CtlEdit *e, const char *text);
+void ce_set_rmp(CtlEdit *e, const char *text);
+/* one press (PSP_CTRL_* bits of the newly pressed buttons) -> CE_* */
+int ce_key(CtlEdit *e, unsigned pressed);
+/* list rows: label of entry k, 1 if it is (part of) the button's current value; returns 0 past the end */
+int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *seen);
+/* label of an action string ("key:space" -> the actions file label, else the short built-in one) */
+void ce_action_text(const CtlEdit *e, const char *act, char *out, int len);
+/* RetroArch remap text for the mapping (the PC app's rmp_text, byte for byte); returns the length */
+int ce_rmp_text(const pspurp_controls *c, char *out, int len);
+
+#endif

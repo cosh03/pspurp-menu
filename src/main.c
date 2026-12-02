@@ -737,6 +737,124 @@ static int load_controls(void) {
 	return 1;
 }
 
+/* ---- Controls editor: everything it needs is read here, before pausing; written in finish() after the resume ---- */
+
+static CtlEdit *ce;          /* in the overlay allocation (after the panel scratch); NULL when none */
+
+static int read_into(const char *path, char *buf, int max) {
+	SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (fd < 0) { buf[0] = 0; return -1; }
+	int n = sceIoRead(fd, buf, max - 1);
+	sceIoClose(fd);
+	if (n < 0) n = 0;
+	buf[n] = 0;
+	return n;
+}
+
+static void ctl_dir_path(char *p, const char *file) {
+	scpy(p, root);
+	scat(p, "/PSP/PSPURP/controls");
+	if (file) { scat(p, "/"); scat(p, file); }
+}
+
+static void load_editor(void) {
+	if (paused || !ce) return;
+	char p[160], line[120];
+	mzero(ce, sizeof *ce);
+	const char *eng = ctl.engine[0] ? ctl.engine : controls_engine(game_sys);
+	scpy(ce->engine, pctl_strieq(eng, "rpgmaker") ? "easyrpg" : eng);
+	ctl_dir_path(p, "presets.cfg");
+	int n = read_into(p, ce->presets, CE_PRESETS_MAX);
+	ce->presets_len = n > 0 ? n : 0;
+	ce->presets_full = n >= CE_PRESETS_MAX - 1;
+	ctl_dir_path(p, "actions-");
+	scat(p, ce->engine);
+	scat(p, ".txt");
+	ce->has_actions_file = read_into(p, ce->actions, CE_ACTIONS_MAX) > 0;
+	scpy(p, game_dir);
+	scat(p, "/controls-auto.cfg");
+	if (read_into(p, ce->out, CE_OUT_MAX) > 0 && pspurp_controls_parse(&ce->autoc, ce->out, 0) > 0) {
+		pspurp_controls *a = &ce->autoc;
+		ce->has_auto = 1;
+		a->source = PCTL_SRC_GAME;
+		if (!a->engine[0]) scpy(a->engine, ce->engine);
+		if (a->preset[0]) pspurp_controls_fill(a, a->preset, ce->presets[0] ? ce->presets : 0);
+	}
+	scpy(p, game_dir);
+	scat(p, "/controls-seen.txt");
+	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_seen(ce, ce->out);
+	if (pctl_strieq(ce->engine, "retro")) {
+		scpy(p, game_dir);
+		scat(p, "/controls-rmp.txt");
+		if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_rmp(ce, ce->out);
+	}
+	ce->out[0] = 0;
+	ce_init(ce, &ctl);
+	scpy(line, "editor: ");
+	scat(line, ce->engine);
+	scat(line, ", ");
+	scat_int(line, ce->n_act);
+	scat(line, ce->has_actions_file ? " actions" : " actions (no actions file)");
+	scat(line, ", ");
+	scat_int(line, ce->npl);
+	scat(line, " presets, auto ");
+	scat_int(line, ce->has_auto);
+	scat(line, ", seen ");
+	scat_int(line, ce->n_seen);
+	scat(line, ", rmp ");
+	scat_int(line, ce->n_rmp);
+	logs(line);
+}
+
+static void log_write(const char *what, const char *path, int r, int n) {
+	char line[200];
+	scpy(line, "controls: ");
+	scat(line, what);
+	scat(line, slen(path) < 150 ? path : "...");
+	if (r < 0) { scat(line, " FAILED "); scat_hex(line, (u32)r); }
+	else { scat(line, " ("); scat_int(line, n); scat(line, " bytes)"); }
+	logs(line);
+}
+
+/* after the game runs again: one write per changed file, then signal the players (they reload controls.cfg) */
+static void save_controls(void) {
+	if (!ce || !(ce->edits || ce->saved_preset)) return;
+	if (power_quiet || power_suspending) { logs("controls: changes not written (system suspending)"); return; }
+	char p[200];
+	int any = 0;
+	if (ce->saved_preset) {
+		ctl_dir_path(p, 0);
+		sceIoMkdir(p, 0777);
+		ctl_dir_path(p, "presets.cfg");
+		int r = pspurp_controls_write_file(p, ce->presets, ce->presets_len);
+		log_write("wrote ", p, r, ce->presets_len);
+	}
+	if (ce->edits) {
+		int n = pspurp_controls_format(&ctl, 0, ce->out, CE_OUT_MAX);
+		scpy(p, game_dir);
+		scat(p, "/controls.cfg");
+		int r = n < 0 ? -1 : pspurp_controls_write_file(p, ce->out, n);
+		log_write("wrote ", p, r, n);
+		any = r >= 0;
+		if (pctl_strieq(ce->engine, "retro") && ce->n_rmp) {
+			n = ce_rmp_text(&ctl, ce->out, CE_OUT_MAX);
+			for (int i = 0; i < ce->n_rmp; i++) {
+				scpy(p, root);
+				scat(p, "/");
+				scat(p, ce->rmp[i]);
+				r = pspurp_controls_write_file(p, ce->out, n);
+				log_write("wrote ", p, r, n);
+			}
+		}
+	}
+	if (any) {
+		char line[64] = "controls: signalled ";
+		scat_int(line, pspurp_controls_signal());
+		scat(line, " player(s)");
+		logs(line);
+	}
+}
+
 static void copy_game_frame(void) {
 	void *top = 0;
 	int bw = 0, fmt = 0;
@@ -751,6 +869,7 @@ static void copy_game_frame(void) {
 
 enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM };
 
+#define CE_BYTES ((sizeof(CtlEdit) + 63) & ~63u)
 static SceUID ov_block = -1;
 static u16 *ov_draw;      /* cached alias (draw here, then write back) */
 static u16 *panel_buf;    /* panel scratch (cached), drawn off-screen then copied onto the overlay */
@@ -762,12 +881,13 @@ static volatile int in_menu, rescued;   /* rescued: the watchdog resumed the gam
 static int ov_alloc(void) {
 	static const int parts[] = { 1, 2 };   /* kernel, then user (the game is paused while we hold it) */
 	for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES + PANEL_BYTES, NULL);
+		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES + PANEL_BYTES + CE_BYTES, NULL);
 		if (ov_block >= 0) {
 			u32 phys = (u32)sceKernelGetBlockHeadAddr(ov_block) & 0x1FFFFFFF;
 			ov_draw = (u16 *)(0x80000000 | phys);
 			ov_show = (void *)(0xA0000000 | phys);
 			panel_buf = ov_draw + OV_BYTES / 2;
+			ce = (CtlEdit *)(ov_draw + (OV_BYTES + PANEL_BYTES) / 2);
 			return 1;
 		}
 	}
@@ -776,6 +896,9 @@ static int ov_alloc(void) {
 }
 
 static void ov_free(void) {
+	ui_set_editor(0);
+	ui_set_controls(0);
+	ce = 0;
 	if (ov_block >= 0) sceKernelFreePartitionMemory(ov_block);
 	ov_block = -1;
 }
@@ -790,7 +913,6 @@ static void close_overlay(void) {
 		sceDisplayWaitVblankStart();
 		shown = 0;
 	}
-	ov_free();
 }
 
 /* open and run the menu; returns ACT_*. The game stays paused on return (caller resumes). */
@@ -813,7 +935,9 @@ static int run_menu(int system_first) {
 	int love = is_love || (module_loaded("PSPURP LOVE") || module_loaded("Balatro"));
 	int lmouse = love ? read_love_mouse() : -1;
 	int has_ctl = load_controls();
+	if (has_ctl) load_editor();
 	ui_set_controls(has_ctl ? &ctl : 0);
+	ui_set_editor(has_ctl ? ce : 0);
 	logs("open: pausing");
 	heartbeat = now_ms();
 	in_menu = 1;
@@ -912,7 +1036,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 			if (pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) t_rep = t + 350;
 			else if (t >= t_rep) { pr |= b & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT); t_rep = t + 50; }
 		}
-		/* up/down auto-repeat while the Controls page scrolls */
+		/* up/down auto-repeat on the Controls page (lists) */
 		if (v.page == PAGE_CONTROLS && (b & (PSP_CTRL_UP | PSP_CTRL_DOWN))) {
 			if (pr & (PSP_CTRL_UP | PSP_CTRL_DOWN)) t_rep = t + 350;
 			else if (t >= t_rep) { pr |= b & (PSP_CTRL_UP | PSP_CTRL_DOWN); t_rep = t + 60; }
@@ -924,13 +1048,10 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 #endif
 		if (pr & PSP_CTRL_HOME) act = ACT_RESUME;
 		else if (v.page == PAGE_CONTROLS) {
-			/* read-only list: scroll, O / X back to the items */
-			int ms = ui_ctl_max_scroll();
-			if ((pr & PSP_CTRL_UP) && v.ctl_scroll > 0) v.ctl_scroll--;
-			if ((pr & PSP_CTRL_DOWN) && v.ctl_scroll < ms) v.ctl_scroll++;
-			if (pr & PSP_CTRL_LTRIGGER) v.ctl_scroll = v.ctl_scroll > 6 ? v.ctl_scroll - 6 : 0;
-			if (pr & PSP_CTRL_RTRIGGER) v.ctl_scroll = v.ctl_scroll + 6 < ms ? v.ctl_scroll + 6 : ms;
-			if (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) v.page = PAGE_MAIN;
+			/* the editor: all changes stay in memory until the menu closes (written in finish) */
+			int r = ce ? ce_key(ce, pr & USER_BUTTONS) : (pr & PSP_CTRL_CIRCLE) ? CE_BACK : CE_NONE;
+			if (r == CE_BACK) v.page = PAGE_MAIN;
+			else if (r == CE_CHANGED) v.ctl_rev++;
 		} else if (pr & PSP_CTRL_CIRCLE) {
 			if (v.system_wait) { v.system_wait = 0; popup(0); dirty = 1; }
 			else act = ACT_RESUME;
@@ -1020,7 +1141,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 					last = pad_now();
 					break;
 				}
-				case ITEM_CONTROLS: v.page = PAGE_CONTROLS; v.ctl_scroll = 0; break;
+				case ITEM_CONTROLS: v.page = PAGE_CONTROLS; v.ctl_rev++; break;
 				case ITEM_BACK: act = ACT_BACK; break;
 				case ITEM_SLEEP: act = ACT_SLEEP; break;
 				case ITEM_SYSTEM: act = ACT_SYSTEM; break;
@@ -1059,6 +1180,8 @@ static void finish(int wait_buttons) {
 	scat(line, rescued ? " threads (after watchdog)" : " threads");
 	logs(line);
 	rescued = 0;
+	save_controls();   /* the game runs again: file I/O is allowed */
+	ov_free();
 }
 
 /* watchdog: if the menu thread stops ticking for 3 s while the game is paused (blocked on a lock a suspended

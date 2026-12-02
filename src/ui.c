@@ -266,7 +266,7 @@ static void draw(uint16_t *d, const MenuView *v) {
 	else if (v->sel == ITEM_MOUSE)
 		text(d, PX + 12, fy, "Tip: Select + R switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_CONTROLS)
-		text(d, PX + 12, fy, "X shows this game's buttons   O resume", 1, C_DIM);
+		text(d, PX + 12, fy, "X edits this game's buttons   O resume", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)
 		text(d, PX + 12, fy, "<- -> fine   L R big steps   O resume", 1, C_DIM);
 	else if (v->sel == ITEM_VOLUME)
@@ -319,24 +319,21 @@ void ui_blit_panel(uint16_t *ov, const uint16_t *panel) {
 	}
 }
 
-/* ---- Controls page: the game's mapping (controls.cfg, or the engine's default preset), read-only ------------ */
+/* ---- Controls page: the in-game editor (ctl_edit.c) on a pixel PSP ------------------------------------------ */
 
 static const pspurp_controls *g_ctl;
+static const CtlEdit *g_ed;
 void ui_set_controls(const void *controls) { g_ctl = (const pspurp_controls *)controls; }
+void ui_set_editor(const CtlEdit *e) { g_ed = e; if (e) g_ctl = e->c; }
 
-#define CTL_TOP (PY + 56)          /* scrolling area */
-#define CTL_BOT (PY + PH - 24)
-#define CTL_ROW 11
-#define CTL_VIS ((CTL_BOT - CTL_TOP) / CTL_ROW)
-#define CTL_MAP_ROWS 7             /* the button map scrolls with the list */
-#define CTL_COLS 38                /* chars per text row */
-#define CTL_VAL_COL 9              /* value column of "Name: value" rows */
-#define CTL_MAX_LINES 64
-
-enum { CL_HEAD, CL_KV, CL_TEXT, CL_MORE };
-typedef struct { char k[12]; char t[CTL_COLS + 2]; unsigned char kind; } CtlLine;
-static CtlLine c_lines[CTL_MAX_LINES];
-static int c_n;
+#define MAP_TOP (PY + 52)
+#define INFO_Y (PY + 118)
+#define SEEN_Y (PY + 129)
+#define ROW0_Y (PY + 141)
+#define ROW_P 10
+#define LIST_Y (PY + 68)
+#define LIST_P 11
+#define COLS 39                    /* chars per full-width text row */
 
 /* ASCII only (the font): a UTF-8 sequence becomes one '?' ("LÖVE" -> "L?VE"), O-umlaut -> O */
 static void ascii(char *o, const char *s, int max) {
@@ -344,86 +341,27 @@ static void ascii(char *o, const char *s, int max) {
 	for (const unsigned char *p = (const unsigned char *)s; *p && n < max - 1; p++) {
 		if (*p < 128) { o[n++] = (char)*p; continue; }
 		if ((*p & 0xC0) == 0x80) continue;
-		o[n++] = (p[0] == 0xC3 && (p[1] == 0x96 || p[1] == 0xB6)) ? 'O' : '?';
+		if (p[0] == 0xE2 && p[1] == 0x86 && p[2] >= 0x90 && p[2] <= 0x93) {   /* arrows (the app's labels) */
+			static const char *const arrow[4] = { "Left", "Up", "Right", "Down" };
+			for (const char *w = arrow[p[2] - 0x90]; *w && n < max - 1; w++) o[n++] = *w;
+			continue;
+		}
+		o[n++] = (p[0] == 0xC3 && (p[1] == 0x96 || p[1] == 0xB6)) ? 'O' : p[0] == 0xE2 && p[1] == 0x80 ? '-' : '?';
 	}
 	o[n] = 0;
 }
 
-static void add(int kind, const char *k, const char *t) {
-	/* wraps t at spaces into rows of CTL_COLS (values: CTL_COLS - CTL_VAL_COL); continuation rows are CL_MORE */
-	char a[160];
-	ascii(a, t ? t : "", sizeof a);
-	int width = kind == CL_KV ? CTL_COLS - CTL_VAL_COL : CTL_COLS, pos = 0, len = 0, first = 1;
-	while (a[len]) len++;
-	do {
-		if (c_n >= CTL_MAX_LINES) return;
-		CtlLine *L = &c_lines[c_n++];
-		int take = len - pos;
-		if (take > width) {
-			take = width;
-			while (take > width / 2 && a[pos + take] != ' ') take--;
-			if (a[pos + take] != ' ') take = width;
-		}
-		int i;
-		for (i = 0; i < take; i++) L->t[i] = a[pos + i];
-		L->t[i] = 0;
-		L->kind = (unsigned char)(first ? kind : kind == CL_KV ? CL_MORE : kind);
-		L->k[0] = 0;
-		if (first && k) ascii(L->k, k, sizeof L->k);
-		pos += take;
-		while (a[pos] == ' ') pos++;
-		first = 0;
-	} while (pos < len);
-}
-
-static const char *stick_text(const char *m) {
-	if (pctl_strieq(m, "dpad")) return "works as the d-pad";
-	if (pctl_strieq(m, "mouse")) return "moves the mouse cursor";
-	if (pctl_strieq(m, "analog")) return "analog stick (game axes)";
-	if (pctl_strieq(m, "off")) return "not used";
-	return "the player's default";
-}
-
-static void build_lines(void) {
-	const pspurp_controls *c = g_ctl;
-	char b[120];
-	c_n = 0;
-	if (!c) return;
-	add(CL_HEAD, 0, "Buttons");
-	for (int i = 0; i < PCTL_N; i++) {
-		if (c->act[i][0]) pspurp_controls_label(c->act[i], b, sizeof b);
-		else pctl_copy(b, "(player default)", sizeof b);
-		add(CL_KV, pspurp_ctl_glyphs[i], b);
-	}
-	int any = 0;
-	for (int i = 0; i < PCTL_N; i++) any |= c->mouse_act[i][0] != 0;
-	if (any) {
-		add(CL_HEAD, 0, "Virtual mouse on: also");
-		for (int i = 0; i < PCTL_N; i++)
-			if (c->mouse_act[i][0]) {
-				pspurp_controls_label(c->mouse_act[i], b, sizeof b);
-				add(CL_KV, pspurp_ctl_glyphs[i], b);
-			}
-	}
-	add(CL_HEAD, 0, "Stick");
-	add(CL_KV, "Stick", stick_text(c->stick));
-	if (c->mouse[0]) {
-		pctl_copy(b, pctl_strieq(c->mouse, "on") ? "on at start" : pctl_strieq(c->mouse, "off") ? "off at start"
-		             : "on when the game uses one", sizeof b);
-		add(CL_KV, "Mouse", b);
-	}
-	add(CL_HEAD, 0, "System (fixed)");
-	for (int i = 0; ; i++) {
-		const char *t = pspurp_controls_system(c->engine[0] ? c->engine : 0, i);
-		if (!t) break;
-		add(CL_TEXT, 0, t);
-	}
-}
-
-int ui_ctl_max_scroll(void) {
-	build_lines();
-	int m = CTL_MAP_ROWS + c_n - CTL_VIS;
-	return m > 0 ? m : 0;
+/* ascii + cut to max chars with ".." (o holds max + 1) */
+static void fit(char *o, const char *s, int max) {
+	char a[96];
+	ascii(a, s, sizeof a);
+	if (max < 3) max = 3;
+	if (max > 94) max = 94;
+	int n = 0;
+	while (a[n]) n++;
+	if (n > max) { a[max - 2] = '.'; a[max - 1] = '.'; a[max] = 0; }
+	int i = 0;
+	while ((o[i] = a[i])) i++;
 }
 
 /* 7x7 face-button symbols (bit 6 = left) */
@@ -438,115 +376,230 @@ static void sym(uint16_t *d, int x, int y, const unsigned char *s, uint16_t c) {
 			if (s[r] & (0x40 >> b)) fill(d, x + b, y + r, 1, 1, c);
 }
 
+static void outline(uint16_t *d, int x, int y, int w, int h, uint16_t c) {
+	fill(d, x, y, w, 1, c);
+	fill(d, x, y + h - 1, w, 1, c);
+	fill(d, x, y, 1, h, c);
+	fill(d, x + w - 1, y, 1, h, c);
+}
+
 static int mapped(int i) {
 	const char *a = g_ctl ? g_ctl->act[i] : "";
 	return !pctl_strieq(a, "none") && !(a[0] == 0 && g_ctl && g_ctl->source == PCTL_SRC_NONE);
 }
 
 /* a pixel PSP: shoulders, d-pad, stick, screen (stick mode), face buttons, Select / Start. Mapped buttons in the
- * accent colour, unmapped ("none") dim. top = the map's first pixel row (may be scrolled off). */
-static void draw_map(uint16_t *d, int top) {
+ * accent colour, unmapped ("none") dim, the selected one white with a frame. */
+static void draw_map(uint16_t *d, int top, int sel) {
 	int x0 = PX + 26, w = PW - 52, cx = PX + PW / 2;
+	int bx[PCTL_N], by[PCTL_N], bw[PCTL_N], bh[PCTL_N];
+#define COL(i) ((i) == sel ? C_TEXT : mapped(i) ? C_ACCENT : C_DIM)
+#define AT(i, X, Y, W, H) (bx[i] = (X), by[i] = (Y), bw[i] = (W), bh[i] = (H))
 	/* shoulders */
-	fill(d, x0 + 6, top + 4, 40, 5, mapped(PCTL_L) ? C_ACCENT : C_DIM);
-	fill(d, x0 + w - 46, top + 4, 40, 5, mapped(PCTL_R) ? C_ACCENT : C_DIM);
-	text(d, x0 + 50, top + 1, "L", 1, C_DIM);
-	text(d, x0 + w - 56, top + 1, "R", 1, C_DIM);
+	AT(PCTL_L, x0 + 6, top + 3, 40, 5);
+	AT(PCTL_R, x0 + w - 46, top + 3, 40, 5);
+	fill(d, bx[PCTL_L], by[PCTL_L], 40, 5, COL(PCTL_L));
+	fill(d, bx[PCTL_R], by[PCTL_R], 40, 5, COL(PCTL_R));
+	text(d, x0 + 50, top, "L", 1, C_DIM);
+	text(d, x0 + w - 56, top, "R", 1, C_DIM);
 	/* body */
-	fill(d, x0 + 2, top + 9, w - 4, 62, C_EDGE);
-	fill(d, x0, top + 11, w, 58, C_EDGE);
-	fill(d, x0 + 3, top + 11, w - 6, 58, C_BAR_BG);
-	fill(d, x0 + 2, top + 12, w - 4, 56, C_BAR_BG);
+	fill(d, x0 + 2, top + 9, w - 4, 54, C_EDGE);
+	fill(d, x0, top + 11, w, 50, C_EDGE);
+	fill(d, x0 + 3, top + 11, w - 6, 50, C_BAR_BG);
+	fill(d, x0 + 2, top + 12, w - 4, 48, C_BAR_BG);
 	/* screen */
-	fill(d, cx - 58, top + 15, 116, 50, C_EDGE);
-	fill(d, cx - 57, top + 16, 114, 48, C_BG);
+	fill(d, cx - 58, top + 14, 116, 42, C_EDGE);
+	fill(d, cx - 57, top + 15, 114, 40, C_BG);
 	const char *sm = g_ctl && g_ctl->stick[0] ? g_ctl->stick : "default";
 	char b[24] = "Stick: ";
 	int k = 7;
 	for (int i = 0; sm[i] && k < 23; i++) b[k++] = sm[i];
 	b[k] = 0;
-	text(d, cx - text_w(b, 1) / 2, top + 30, b, 1, C_TEXT);
+	text(d, cx - text_w(b, 1) / 2, top + 24, b, 1, C_TEXT);
 	if (g_ctl && g_ctl->mouse[0]) {
 		char m[24] = "Mouse: ";
 		k = 7;
 		for (int i = 0; g_ctl->mouse[i] && k < 23; i++) m[k++] = g_ctl->mouse[i];
 		m[k] = 0;
-		text(d, cx - text_w(m, 1) / 2, top + 42, m, 1, C_DIM);
+		text(d, cx - text_w(m, 1) / 2, top + 36, m, 1, C_DIM);
 	}
 	/* d-pad */
-	int dx = x0 + 28, dy = top + 30;
-	fill(d, dx - 3, dy - 12, 7, 9, mapped(PCTL_UP) ? C_ACCENT : C_DIM);
-	fill(d, dx - 3, dy + 4, 7, 9, mapped(PCTL_DOWN) ? C_ACCENT : C_DIM);
-	fill(d, dx - 12, dy - 3, 9, 7, mapped(PCTL_LEFT) ? C_ACCENT : C_DIM);
-	fill(d, dx + 4, dy - 3, 9, 7, mapped(PCTL_RIGHT) ? C_ACCENT : C_DIM);
+	int dx = x0 + 28, dy = top + 28;
+	AT(PCTL_UP, dx - 3, dy - 12, 7, 9);
+	AT(PCTL_DOWN, dx - 3, dy + 4, 7, 9);
+	AT(PCTL_LEFT, dx - 12, dy - 3, 9, 7);
+	AT(PCTL_RIGHT, dx + 4, dy - 3, 9, 7);
+	for (int i = PCTL_UP; i <= PCTL_RIGHT; i++) fill(d, bx[i], by[i], bw[i], bh[i], COL(i));
 	/* stick (nub under the d-pad) */
 	int stick_on = g_ctl && !pctl_strieq(g_ctl->stick, "off");
-	fill(d, dx - 4, top + 50, 9, 9, C_EDGE);
-	fill(d, dx - 3, top + 51, 7, 7, stick_on ? C_ACCENT : C_DIM);
+	fill(d, dx - 4, top + 45, 9, 9, C_EDGE);
+	fill(d, dx - 3, top + 46, 7, 7, stick_on ? C_ACCENT : C_DIM);
 	/* face buttons */
-	int fx = x0 + w - 32, fy = top + 27;
-	sym(d, fx, fy - 11, sym_tri, mapped(PCTL_TRIANGLE) ? C_ACCENT : C_DIM);
-	sym(d, fx - 11, fy, sym_sqr, mapped(PCTL_SQUARE) ? C_ACCENT : C_DIM);
-	sym(d, fx + 11, fy, sym_cir, mapped(PCTL_CIRCLE) ? C_ACCENT : C_DIM);
-	sym(d, fx, fy + 11, sym_crs, mapped(PCTL_CROSS) ? C_ACCENT : C_DIM);
+	int fx = x0 + w - 32, fy = top + 26;
+	AT(PCTL_TRIANGLE, fx, fy - 11, 7, 7);
+	AT(PCTL_SQUARE, fx - 11, fy, 7, 7);
+	AT(PCTL_CIRCLE, fx + 11, fy, 7, 7);
+	AT(PCTL_CROSS, fx, fy + 11, 7, 7);
+	sym(d, bx[PCTL_TRIANGLE], by[PCTL_TRIANGLE], sym_tri, COL(PCTL_TRIANGLE));
+	sym(d, bx[PCTL_SQUARE], by[PCTL_SQUARE], sym_sqr, COL(PCTL_SQUARE));
+	sym(d, bx[PCTL_CIRCLE], by[PCTL_CIRCLE], sym_cir, COL(PCTL_CIRCLE));
+	sym(d, bx[PCTL_CROSS], by[PCTL_CROSS], sym_crs, COL(PCTL_CROSS));
 	/* select / start (right of the stick row, as on the PSP's lower edge) */
-	fill(d, cx + 66, top + 60, 10, 3, mapped(PCTL_SELECT) ? C_ACCENT : C_DIM);
-	fill(d, cx + 80, top + 60, 10, 3, mapped(PCTL_START) ? C_ACCENT : C_DIM);
+	AT(PCTL_SELECT, cx + 66, top + 54, 10, 3);
+	AT(PCTL_START, cx + 80, top + 54, 10, 3);
+	fill(d, bx[PCTL_SELECT], by[PCTL_SELECT], 10, 3, COL(PCTL_SELECT));
+	fill(d, bx[PCTL_START], by[PCTL_START], 10, 3, COL(PCTL_START));
+	if (sel >= 0 && sel < PCTL_N) outline(d, bx[sel] - 3, by[sel] - 3, bw[sel] + 6, bh[sel] + 6, C_TEXT);
+#undef COL
+#undef AT
+}
+
+/* "Cross: Space / Z" for a button's value */
+static void value_text(char *o, int len, const char *v) {
+	if (!v[0]) { cat(o, "(player default)"); return; }
+	if (pctl_strieq(v, "none")) { cat(o, "Nothing"); return; }
+	const char *p = v;
+	pspurp_action a;
+	int n = 0;
+	while (pspurp_action_next(&p, &a)) n++;
+	char t[80];
+	if (n == 1 && g_ed) ce_action_text(g_ed, v, t, sizeof t);
+	else pspurp_controls_label(v, t, sizeof t);
+	int k = 0;
+	while (o[k]) k++;
+	for (int i = 0; t[i] && k < len - 1; i++) o[k++] = t[i];
+	o[k] = 0;
+}
+
+static void draw_list(uint16_t *d, const CtlEdit *e) {
+	char b[96], t[64];
+	if (e->list == CE_LIST_SYSTEM) cat(b, "Fixed system shortcuts");
+	else { b[0] = 0; cat(cat(b, pspurp_ctl_glyphs[e->list_btn]), " does:"); }
+	text(d, PX + 14, PY + 56, b, 1, C_ACCENT);
+	for (int r = 0; r < CE_LIST_VIS; r++) {
+		int k = e->list_scroll + r, cur, seen;
+		if (!ce_list_row(e, k, t, sizeof t, &cur, &seen)) break;
+		int y = LIST_Y + r * LIST_P, sel = e->list == CE_LIST_PICK && k == e->list_sel;
+		if (sel) {
+			fill(d, PX + 8, y - 2, PW - 20, LIST_P - 1, C_SEL);
+			fill(d, PX + 8, y - 2, 3, LIST_P - 1, C_ACCENT);
+		}
+		if (cur) text(d, PX + 16, y, "*", 1, C_ACCENT);
+		fit(b, t, seen ? COLS - 14 : COLS - 4);
+		text(d, PX + 26, y, b, 1, sel || e->list == CE_LIST_SYSTEM ? C_TEXT : C_DIM);
+		if (seen) text(d, PX + PW - 16 - text_w("game uses", 1), y, "game uses", 1, C_ACCENT);
+	}
+	if (e->list_n > CE_LIST_VIS) {   /* scrollbar */
+		int th = CE_LIST_VIS * LIST_P, bh = th * CE_LIST_VIS / e->list_n;
+		if (bh < 8) bh = 8;
+		int maxs = e->list_n - CE_LIST_VIS;
+		int by = LIST_Y - 2 + (th - bh) * e->list_scroll / (maxs > 0 ? maxs : 1);
+		fill(d, PX + PW - 9, LIST_Y - 2, 2, th, C_BAR_BG);
+		fill(d, PX + PW - 9, by, 2, bh, C_ACCENT);
+	}
+}
+
+static void draw_rows(uint16_t *d, const CtlEdit *e) {
+	static const char *const names[] = { "Stick mode", "Preset", "Save as new preset", "Reset to Auto",
+	                                     "System shortcuts" };
+	char v[48];
+	for (int r = 0; r < CE_CURSORS - CE_ROW_STICK; r++) {
+		int row = CE_ROW_STICK + r, y = ROW0_Y + r * ROW_P, sel = e->cur == row;
+		if (sel) {
+			fill(d, PX + 8, y - 1, PW - 16, ROW_P - 1, C_SEL);
+			fill(d, PX + 8, y - 1, 3, ROW_P - 1, C_ACCENT);
+		}
+		const char *name = row == CE_ROW_RESET && !e->has_auto ? "Reset to default" : names[r];
+		text(d, PX + 16, y, name, 1, sel ? C_TEXT : C_DIM);
+		v[0] = 0;
+		if (row == CE_ROW_STICK) cat(v, e->c->stick[0] ? e->c->stick : "default");
+		else if (row == CE_ROW_PRESET) {
+			if (e->npl) fit(v, e->pl[e->pl_sel].name, 20);
+			else cat(v, "-");
+		} else if (row == CE_ROW_SYSTEM) cat(v, "locked");
+		if (!v[0]) continue;
+		int arrows = sel && (row == CE_ROW_STICK || row == CE_ROW_PRESET);
+		int vx = PX + PW - 16 - text_w(v, 1) - (arrows ? 10 : 0);
+		text(d, vx, y, v, 1, row == CE_ROW_SYSTEM ? C_DIM : sel ? C_TEXT : C_DIM);
+		if (arrows) {
+			text(d, vx - 10, y, "<", 1, C_ACCENT);
+			text(d, PX + PW - 20, y, ">", 1, C_ACCENT);
+		}
+	}
 }
 
 static void draw_controls(uint16_t *d, const MenuView *v) {
+	const CtlEdit *e = g_ed;
 	const pspurp_controls *c = g_ctl;
-	char b[80];
+	char b[96];
+	(void)v;
 	fill(d, PX - 2, PY - 2, PW + 4, PH + 4, C_EDGE);
 	fill(d, PX, PY, PW, PH, C_BG);
 	fill(d, PX, PY, PW, 3, C_EDGE);
 	text(d, PX + 12, PY + 12, "Controls", 2, C_ACCENT);
-	/* preset name (left), where it comes from (right) */
-	const char *src = !c || c->source == PCTL_SRC_NONE ? "" : c->source == PCTL_SRC_GAME ? "this game" : "default";
+	/* preset name (left), where the mapping comes from / "edited" (right) */
+	int retro = c && pctl_strieq(c->engine, "retro");
+	int dirty = e && e->edits;
+	const char *src = dirty ? (retro ? "next launch" : "edited")
+	                : !c || c->source == PCTL_SRC_NONE ? "" : c->source == PCTL_SRC_GAME ? "this game" : "default";
 	int sw = text_w(src, 1);
-	text(d, PX + PW - 12 - sw, PY + 36, src, 1, c && c->source == PCTL_SRC_GAME ? C_ACCENT : C_DIM);
-	char nm[64];
-	ascii(nm, c ? (c->name[0] ? c->name : c->preset[0] ? c->preset : "No mapping") : "No mapping", sizeof nm);
-	int max = (PW - 24 - sw - 10) / 7, n = 0;
-	char *p = b;
-	const char *pre = "Preset: ";
-	while (*pre) *p++ = *pre++;
-	for (int i = 0; nm[i] && n < max - 8 && n < 60; i++, n++) *p++ = nm[i];
-	*p = 0;
+	text(d, PX + PW - 12 - sw, PY + 36, src, 1, dirty || (c && c->source == PCTL_SRC_GAME) ? C_ACCENT : C_DIM);
+	b[0] = 0;
+	cat(b, "Preset: ");
+	fit(b + 8, c ? (c->name[0] ? c->name : c->preset[0] ? c->preset : "No mapping") : "No mapping",
+	    (PW - 24 - sw - 10) / 7 - 8);
 	text(d, PX + 12, PY + 36, b, 1, C_TEXT);
 	fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
 
-	build_lines();
-	int total = CTL_MAP_ROWS + c_n, maxs = total - CTL_VIS > 0 ? total - CTL_VIS : 0;
-	int sc = v->ctl_scroll < 0 ? 0 : v->ctl_scroll > maxs ? maxs : v->ctl_scroll;
-	g_cy0 = CTL_TOP - 2;
-	g_cy1 = CTL_BOT;
-	int y0 = CTL_TOP - sc * CTL_ROW;
-	draw_map(d, y0);
-	for (int i = 0; i < c_n; i++) {
-		int y = y0 + (CTL_MAP_ROWS + i) * CTL_ROW + 1;
-		if (y < g_cy0 || y + 9 > g_cy1) continue;   /* whole rows only */
-		const CtlLine *L = &c_lines[i];
-		int x = PX + 14;
-		if (L->kind == CL_HEAD) {
-			text(d, x, y, L->t, 1, C_ACCENT);
-			fill(d, x + text_w(L->t, 1) + 6, y + 4, PX + PW - 22 - (x + text_w(L->t, 1) + 6), 1, C_BAR_BG);
-		} else if (L->kind == CL_KV || L->kind == CL_MORE) {
-			if (L->kind == CL_KV) text(d, x, y, L->k, 1, C_DIM);
-			text(d, x + CTL_VAL_COL * 7, y, L->t, 1, C_TEXT);
-		} else text(d, x, y, L->t, 1, C_TEXT);
-	}
-	g_cy0 = 0;
-	g_cy1 = SCR_H;
-	/* scrollbar */
-	if (maxs > 0) {
-		int th = CTL_BOT - CTL_TOP, bh = th * CTL_VIS / total;
-		if (bh < 8) bh = 8;
-		int by = CTL_TOP + (th - bh) * sc / maxs;
-		fill(d, PX + PW - 9, CTL_TOP, 2, th, C_BAR_BG);
-		fill(d, PX + PW - 9, by, 2, bh, C_ACCENT);
-	}
 	int fy = PY + PH - 16;
 	fill(d, PX + 10, fy - 6, PW - 20, 1, C_BAR_BG);
-	text(d, PX + 12, fy, maxs > 0 ? "Up/Down scroll   O back   read-only" : "O back   read-only", 1, C_DIM);
+	if (!e || !c) {
+		text(d, PX + 12, fy, "O back", 1, C_DIM);
+		return;
+	}
+	if (e->list) {
+		draw_list(d, e);
+		text(d, PX + 12, fy, e->list == CE_LIST_PICK ? "X set   O cancel   L R page" : "O back   these can't change",
+		     1, C_DIM);
+		return;
+	}
+	draw_map(d, MAP_TOP, e->cur < PCTL_N ? e->cur : -1);
+	/* the selected button's action */
+	int btn = e->cur < PCTL_N ? e->cur : e->last_btn;
+	b[0] = 0;
+	cat(cat(b, pspurp_ctl_glyphs[btn]), ": ");
+	value_text(b, sizeof b, c->act[btn]);
+	char f[48];
+	fit(f, b, COLS);
+	text(d, PX + 14, INFO_Y, f, 1, e->cur < PCTL_N ? C_TEXT : C_DIM);
+	/* keys the game polled that no button sends */
+	if (e->n_seen) {
+		char *p = b;
+		*p = 0;
+		p = cat(p, "Game also uses: ");
+		for (int k = 0; k < e->n_seen; k++) {
+			char t[24];
+			pspurp_action a;
+			cat(a.kind, "key");
+			pctl_copy(a.arg, e->seen_raw[e->seen[k]], sizeof a.arg);
+			a.quiet = 0;
+			pspurp_action_label(&a, t, sizeof t);
+			if (p - b + 3 + (int)sizeof t > (int)sizeof b) break;
+			if (k) p = cat(p, ", ");
+			p = cat(p, t);
+		}
+		fit(f, b, COLS);
+		text(d, PX + 14, SEEN_Y, f, 1, C_ACCENT);
+	} else if (retro) text(d, PX + 14, SEEN_Y, "RetroArch: applies at the next launch", 1, C_DIM);
+	draw_rows(d, e);
+	/* footer: the last action's message, else what the keys do here */
+	const char *hint = e->msg[0] ? e->msg
+	                 : e->cur < PCTL_N ? "X change   O back   d-pad: pick a button"
+	                 : e->cur == CE_ROW_STICK ? "<- -> what the stick does   O back"
+	                 : e->cur == CE_ROW_PRESET ? "<- -> choose   X use it   O back"
+	                 : e->cur == CE_ROW_SAVE ? "X saves this layout as a preset"
+	                 : e->cur == CE_ROW_RESET ? (e->has_auto ? "X back to the detected mapping" : "X back to the engine default")
+	                 : "X shows the fixed shortcuts";
+	fit(f, hint, COLS + 2);
+	text(d, PX + 12, fy, f, 1, e->msg[0] ? C_ACCENT : C_DIM);
 }

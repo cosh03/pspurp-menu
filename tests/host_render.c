@@ -140,33 +140,89 @@ int main(void) {
 	ui_copy_frame(ov, src, 512, FMT_8888);
 	ui_draw(ov, &v);
 	save("ctl_item");
+	/* the editor: LOVE game without controls.cfg, actions file, seen keys */
+	static CtlEdit e;
 	CHECK(pspurp_controls_load(&c, "out/no-such-game", "love") == 0 && c.source == PCTL_SRC_BUILTIN);
-	ui_set_controls(&c);
+	memset(&e, 0, sizeof e);
+	strcpy(e.engine, "love");
+	strcpy(e.actions, "# love actions\nkey:up\t\xE2\x86\x91 key\nkey:space\tSpace key\nkey:c\tC key\nkey:lshift\tLeft Shift key\n"
+	       "pad:a\tGamepad A\r\nmouse:1\tLeft click\n");
+	e.has_actions_file = 1;
+	ce_set_seen(&e, "c\nLShift\n# x\nspace\n");
+	ce_init(&e, &c);
+	CHECK(e.n_act == 6 && !strcmp(e.actions + e.lab_off[4], "Gamepad A"));
+	CHECK(e.npl >= 3 && !strcmp(e.pl[e.pl_sel].id, "love-gamepad"));
+	CHECK(e.n_seen_raw == 3 && e.n_seen == 3);   /* love-gamepad sends no keys */
+	ui_set_editor(&e);
 	v.page = PAGE_CONTROLS;
 	ui_draw(ov, &v);
-	save("ctl_default");
-	CHECK(ui_ctl_max_scroll() > 0);
-	v.ctl_scroll = 9;
+	save("ctl_editor");
+	CHECK(ce_key(&e, 0x4000) == CE_CHANGED && e.list == CE_LIST_PICK && e.list_btn == PCTL_CROSS);
+	CHECK(e.pick[1] == -2 && e.pick[2] == -3);   /* seen keys first, after Nothing */
 	ui_draw(ov, &v);
-	save("ctl_default_scrolled");
-	v.ctl_scroll = 999;
+	save("ctl_pick");
+	CHECK(e.list_sel == 5);                       /* starts on the current action (pad:a) */
+	ce_key(&e, 0x100);                            /* L: page up to Nothing, then down to "C key" (seen) */
+	ce_key(&e, 0x40);
+	ce_key(&e, 0x4000);
+	CHECK(!strcmp(c.act[PCTL_CROSS], "key:c") && e.edits == 1 && e.n_seen == 2 && e.list == CE_LIST_NONE);
+	/* stick row: Cross -> Start -> rows; cycle */
+	ce_key(&e, 0x40); ce_key(&e, 0x40);
+	CHECK(e.cur == PCTL_START || e.cur == CE_ROW_STICK);
+	if (e.cur == PCTL_START) ce_key(&e, 0x40);
+	CHECK(e.cur == CE_ROW_STICK);
+	ce_key(&e, 0x20);                              /* analog -> off */
+	CHECK(!strcmp(c.stick, "off"));
+	ce_key(&e, 0x40); ce_key(&e, 0x40);            /* Save as new preset */
+	CHECK(e.cur == CE_ROW_SAVE);
+	ce_key(&e, 0x4000);
+	CHECK(e.saved_preset && !strcmp(c.preset, "user-psp-1") && !strcmp(c.name, "My preset 1"));
+	CHECK(strstr(e.presets, "[user-psp-1]\nengine = love\nname = My preset 1\nstick = off\n") == e.presets);
+	CHECK(strstr(e.presets, "CROSS = key:c\n") != NULL);
 	ui_draw(ov, &v);
-	save("ctl_default_end");
-	FILE *cf = fopen("out/ctlgame/controls.cfg", "w");
-	if (!cf) { system("mkdir -p out/ctlgame"); cf = fopen("out/ctlgame/controls.cfg", "w"); }
-	fputs("version = 1\nengine = ags\npreset = ags-default\nname = My AGS layout \xC3\x96\nstick = mouse\nmouse = on\n"
-	      "CROSS = click:left key:space\nCIRCLE = click:right\nSQUARE = key:escape key:f5 key:f7 key:tab key:return\n"
-	      "SELECT = none\nSTART = none\nL = cursor:prev\nR = cursor:next\n", cf);
-	fclose(cf);
-	CHECK(pspurp_controls_load(&c, "out/ctlgame", "ags") == 1 && c.source == PCTL_SRC_GAME);
-	v.page = PAGE_CONTROLS; v.ctl_scroll = 0;
-	strcpy(v.game, "The Cabin \x01 AGS");
+	save("ctl_saved");
+	ce_key(&e, 0x4000);                            /* again: n = 2, appended after a blank line */
+	CHECK(strstr(e.presets, "\n\n[user-psp-2]\n") != NULL && !strcmp(c.preset, "user-psp-2"));
+	ce_key(&e, 0x40);                              /* Reset to default */
+	ce_key(&e, 0x4000);
+	CHECK(!strcmp(c.preset, "love-gamepad") && !strcmp(c.act[PCTL_CROSS], "pad:a") && !strcmp(c.stick, "analog"));
+	ce_key(&e, 0x40);
+	ce_key(&e, 0x4000);
+	CHECK(e.list == CE_LIST_SYSTEM && e.list_n >= 4);
 	ui_draw(ov, &v);
-	save("ctl_custom");
-	v.ctl_scroll = 999;
+	save("ctl_system");
+	ce_key(&e, 0x2000);
+	CHECK(e.list == CE_LIST_NONE && ce_key(&e, 0x2000) == CE_BACK);
+	static char out[CE_OUT_MAX];
+	int n = pspurp_controls_format(&c, 0, out, sizeof out);
+	CHECK(n > 0 && strstr(out, "version = 1\nengine = love\npreset = love-gamepad\n") == out);
+
+	/* RetroArch: rmp text identical to the app's rmp_text */
+	CHECK(pspurp_controls_load(&c, "out/no-such-game", "retro") == 0);
+	memset(&e, 0, sizeof e);
+	strcpy(e.engine, "retro");
+	ce_set_rmp(&e, "PSP/RETROARCH/CONFIG/gpSP/Game.rmp\r\n/PSP/RETROARCH/remaps/gpSP/Game.rmp\n");
+	ce_init(&e, &c);
+	CHECK(e.n_rmp == 2 && !strcmp(e.rmp[1], "PSP/RETROARCH/remaps/gpSP/Game.rmp"));
+	CHECK(e.n_act > 0);                           /* no actions file: built from the presets */
+	strcpy(c.act[PCTL_CROSS], "~retro:A retro:b");
+	strcpy(c.act[PCTL_SELECT], "none");
+	strcpy(c.act[PCTL_L], "retro:l2");
+	strcpy(c.stick, "dpad");
+	ce_rmp_text(&c, out, sizeof out);
+	FILE *rf = fopen("out/rmp.txt", "w");
+	fputs(out, rf);
+	fclose(rf);
+	CHECK(strstr(out, "input_player1_btn_up = \"4\"\n") == out);
+	CHECK(strstr(out, "input_player1_btn_b = \"8\"\n") && strstr(out, "input_player1_btn_select = \"-1\"\n"));
+	CHECK(strstr(out, "input_player1_btn_l = \"12\"\n"));
+	CHECK(strstr(out, "\ninput_player1_analog_dpad_mode = \"1\"\n") && out[strlen(out) - 1] == '\n');
+	e.edits = 1;
+	ui_set_editor(&e);
 	ui_draw(ov, &v);
-	save("ctl_custom_end");
+	save("ctl_retro");
 	free(src);
+	ui_set_editor(0);
 
 	printf(fails ? "host tests: %d FAILED\n" : "host tests: all passed\n", fails);
 	return fails != 0;
