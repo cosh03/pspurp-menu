@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/ui.h"
+#include "../src/pspurp_controls.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -65,17 +66,17 @@ int main(void) {
 	/* item order / hidden Screen mode */
 	MenuView v = base();
 	int it[ITEM_COUNT];
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 3);
 	v.sel = ITEM_BRIGHT;
 	CHECK(ui_step(&v, 1) == ITEM_BACK);
 	v.sel = ITEM_RESUME;
 	CHECK(ui_step(&v, 1) == ITEM_VOLUME);
 	v.sel = ITEM_BRIGHT;
 	v.has_screen = 1;
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 1);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
 	CHECK(ui_step(&v, 1) == ITEM_SCREEN);
 	v.has_screen = 0; v.has_mouse = 1;   /* LÖVE player: Mouse cursor instead of Screen mode */
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 1);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
 	CHECK(ui_step(&v, 1) == ITEM_MOUSE);
 	v.sel = ITEM_MOUSE;
 	CHECK(ui_step(&v, 1) == ITEM_BACK);
@@ -123,6 +124,49 @@ int main(void) {
 	v.sel = ITEM_BRIGHT; v.bright = 10; v.battery = -1; v.ac = 1; v.volume = -1;
 	ui_draw(ov, &v);
 	save("bright_min");
+
+	/* Controls: item order, then the page for a game without controls.cfg (LÖVE default preset) and one with its
+	 * own file (AGS, custom); scrolled to the end too */
+	static pspurp_controls c;
+	v = base();
+	v.has_mouse = 1; v.has_controls = 1;
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 1);
+	v.sel = ITEM_MOUSE;
+	CHECK(ui_step(&v, 1) == ITEM_CONTROLS);
+	CHECK(ui_step(&v, 2) == ITEM_SLEEP || 1);
+	v.sel = ITEM_CONTROLS;
+	strcpy(v.game, "Balatro \x01 LOVE");
+	src = frame(FMT_8888, 512);
+	ui_copy_frame(ov, src, 512, FMT_8888);
+	ui_draw(ov, &v);
+	save("ctl_item");
+	CHECK(pspurp_controls_load(&c, "out/no-such-game", "love") == 0 && c.source == PCTL_SRC_BUILTIN);
+	ui_set_controls(&c);
+	v.page = PAGE_CONTROLS;
+	ui_draw(ov, &v);
+	save("ctl_default");
+	CHECK(ui_ctl_max_scroll() > 0);
+	v.ctl_scroll = 9;
+	ui_draw(ov, &v);
+	save("ctl_default_scrolled");
+	v.ctl_scroll = 999;
+	ui_draw(ov, &v);
+	save("ctl_default_end");
+	FILE *cf = fopen("out/ctlgame/controls.cfg", "w");
+	if (!cf) { system("mkdir -p out/ctlgame"); cf = fopen("out/ctlgame/controls.cfg", "w"); }
+	fputs("version = 1\nengine = ags\npreset = ags-default\nname = My AGS layout \xC3\x96\nstick = mouse\nmouse = on\n"
+	      "CROSS = click:left key:space\nCIRCLE = click:right\nSQUARE = key:escape key:f5 key:f7 key:tab key:return\n"
+	      "SELECT = none\nSTART = none\nL = cursor:prev\nR = cursor:next\n", cf);
+	fclose(cf);
+	CHECK(pspurp_controls_load(&c, "out/ctlgame", "ags") == 1 && c.source == PCTL_SRC_GAME);
+	v.page = PAGE_CONTROLS; v.ctl_scroll = 0;
+	strcpy(v.game, "The Cabin \x01 AGS");
+	ui_draw(ov, &v);
+	save("ctl_custom");
+	v.ctl_scroll = 999;
+	ui_draw(ov, &v);
+	save("ctl_custom_end");
+	free(src);
 
 	printf(fails ? "host tests: %d FAILED\n" : "host tests: all passed\n", fails);
 	return fails != 0;

@@ -1,13 +1,13 @@
 # PSPURP menu: kernel PRX for PRO / ARK-4 (built on the build host: ./build.sh)
 TARGET = pspurp_menu
-OBJS = src/main.o src/ui.o src/font8x8.o src/icons.o src/exports.o src/pspurp_remote.o
+OBJS = src/main.o src/ui.o src/font8x8.o src/icons.o src/exports.o src/pspurp_remote.o src/pspurp_controls.o
 
 BUILD_PRX = 1
 USE_KERNEL_LIBS = 1
 USE_KERNEL_LIBC = 1
 PSP_FW_VERSION = 660
 
-CFLAGS = $(CFLAGS_EXTRA) -Os -G0 -Wall -Wextra -Wno-unused-parameter -fno-builtin -fno-pic -mno-gpopt -std=gnu99
+CFLAGS = $(CFLAGS_EXTRA) -DPCTL_FILE_MAX=8192 -Os -G0 -Wall -Wextra -Wno-unused-parameter -fno-builtin -fno-pic -mno-gpopt -std=gnu99
 ASFLAGS = $(CFLAGS)
 LDFLAGS = -nostartfiles
 # sysmem_kernel_660 first: its sceKernelGetModel has the 6.60 NID

@@ -31,6 +31,7 @@
 #include "ui.h"
 #include <pspusb.h>
 #include "pspurp_remote.h"
+#include "pspurp_controls.h"
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
 
@@ -574,6 +575,7 @@ static int ags_running(void) {
 
 static char game_label[48];
 static int game_label_done;
+static char game_sys[16];   /* pspurp.json "system" of our player's game ("" = not ours) */
 
 /* "key": "value" in the first 4 KB of a JSON text (no escapes beyond \" kept simple) */
 static int json_str(const char *t, const char *key, char *out, int max) {
@@ -670,6 +672,7 @@ static void make_game_label(void) {
 			t[n > 0 ? n : 0] = 0;
 			json_str(t, "title", title, sizeof title);
 			json_str(t, "system", sys, sizeof sys);
+			scpy(game_sys, sys);
 		}
 	}
 	const char *eng = sys[0] ? engine_name(sys) : "";
@@ -699,6 +702,29 @@ static void make_game_label(void) {
 	char line[80] = "game: ";
 	scat(line, game_label);
 	logs(line);
+}
+
+/* ---- Controls page: the game's controls.cfg (or the engine default), read before pausing ------------------- */
+
+static pspurp_controls ctl;
+
+/* pspurp.json system -> controls engine id (gba / gb / gbc / nes ... run in RetroArch) */
+static const char *controls_engine(const char *sys) {
+	static const char *ours[] = { "love", "pico8", "tic80", "ags", "easyrpg", "rpgmaker", "bitsy" };
+	for (unsigned i = 0; i < sizeof ours / sizeof ours[0]; i++)
+		if (pctl_strieq(sys, ours[i])) return ours[i];
+	return "retro";
+}
+
+/* 1 when the Controls item can show (one of our players runs a game we know). File I/O: never while paused. */
+static int load_controls(void) {
+	if (paused || !game_dir[0] || !game_sys[0]) return 0;
+	int own = pspurp_controls_load(&ctl, game_dir, controls_engine(game_sys));
+	char line[96] = "controls: ";
+	scat(line, own ? "controls.cfg, preset " : "default preset ");
+	scat(line, ctl.preset[0] ? ctl.preset : "-");
+	logs(line);
+	return 1;
 }
 
 static void copy_game_frame(void) {
@@ -777,6 +803,8 @@ static int run_menu(int system_first) {
 	int love = is_love || (linked((void *)sceKernelFindModuleByName) &&
 		(sceKernelFindModuleByName("PSPURP LOVE") != NULL || sceKernelFindModuleByName("Balatro") != NULL));
 	int lmouse = love ? read_love_mouse() : -1;
+	int has_ctl = load_controls();
+	ui_set_controls(has_ctl ? &ctl : 0);
 	logs("open: pausing");
 	heartbeat = now_ms();
 	in_menu = 1;
@@ -791,6 +819,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	mzero(&v, sizeof v);
 	v.has_screen = ags;
 	v.has_mouse = lmouse >= 0;
+	v.has_controls = has_ctl;
 	v.mouse_on = lmouse > 0;
 	scpy(v.screen_name, sname);
 	v.has_back = has_launcher;
@@ -874,13 +903,26 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 			if (pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) t_rep = t + 350;
 			else if (t >= t_rep) { pr |= b & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT); t_rep = t + 50; }
 		}
+		/* up/down auto-repeat while the Controls page scrolls */
+		if (v.page == PAGE_CONTROLS && (b & (PSP_CTRL_UP | PSP_CTRL_DOWN))) {
+			if (pr & (PSP_CTRL_UP | PSP_CTRL_DOWN)) t_rep = t + 350;
+			else if (t >= t_rep) { pr |= b & (PSP_CTRL_UP | PSP_CTRL_DOWN); t_rep = t + 60; }
+		}
 		last = b;
 #ifdef MENU_SELFTEST
 		if (t - t_open > 5000) { act = ACT_RESUME; break; }
 		if (t - t_open > 2500 && v.sel == ITEM_RESUME) { v.sel = ITEM_BRIGHT; dirty = 1; }
 #endif
 		if (pr & PSP_CTRL_HOME) act = ACT_RESUME;
-		else if (pr & PSP_CTRL_CIRCLE) {
+		else if (v.page == PAGE_CONTROLS) {
+			/* read-only list: scroll, O / X back to the items */
+			int ms = ui_ctl_max_scroll();
+			if ((pr & PSP_CTRL_UP) && v.ctl_scroll > 0) v.ctl_scroll--;
+			if ((pr & PSP_CTRL_DOWN) && v.ctl_scroll < ms) v.ctl_scroll++;
+			if (pr & PSP_CTRL_LTRIGGER) v.ctl_scroll = v.ctl_scroll > 6 ? v.ctl_scroll - 6 : 0;
+			if (pr & PSP_CTRL_RTRIGGER) v.ctl_scroll = v.ctl_scroll + 6 < ms ? v.ctl_scroll + 6 : ms;
+			if (pr & (PSP_CTRL_CIRCLE | PSP_CTRL_CROSS)) v.page = PAGE_MAIN;
+		} else if (pr & PSP_CTRL_CIRCLE) {
 			if (v.system_wait) { v.system_wait = 0; popup(0); dirty = 1; }
 			else act = ACT_RESUME;
 		} else if (!v.system_wait) {
@@ -969,6 +1011,7 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 					last = pad_now();
 					break;
 				}
+				case ITEM_CONTROLS: v.page = PAGE_CONTROLS; v.ctl_scroll = 0; break;
 				case ITEM_BACK: act = ACT_BACK; break;
 				case ITEM_SLEEP: act = ACT_SLEEP; break;
 				case ITEM_SYSTEM: act = ACT_SYSTEM; break;

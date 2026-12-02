@@ -15,8 +15,12 @@
 /* PSP display pixel formats (PspDisplayPixelFormats) */
 enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
 
-/* menu items; ITEM_SCREEN only shows for our AGS player, ITEM_MOUSE for our LÖVE player */
-enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_MOUSE, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
+/* menu items; ITEM_SCREEN only shows for our AGS player, ITEM_MOUSE for our LÖVE player, ITEM_CONTROLS for any of
+ * our players (the game's controls.cfg or the engine's default preset, read-only) */
+enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_MOUSE, ITEM_CONTROLS, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM,
+       ITEM_COUNT };
+/* pages */
+enum { PAGE_MAIN, PAGE_CONTROLS };
 
 typedef struct {
 	int hour, minute;        /* -1 = unknown */
@@ -34,7 +38,15 @@ typedef struct {
 	int system_wait;         /* "press HOME for the system menu" state */
 	int has_back;            /* launcher found */
 	char screen_name[16];    /* current AGS screen mode ("" = unknown) */
+	int has_controls;        /* show "Controls" (ui_set_controls was given the mapping) */
+	int page;                /* PAGE_* */
+	int ctl_scroll;          /* Controls page: first content row shown */
 } MenuView;
+
+/* the mapping the Controls page lists (a pspurp_controls *, NULL = none); kept by pointer, read at draw time */
+void ui_set_controls(const void *controls);
+/* Controls page: rows the content has, rows that fit, the largest ctl_scroll */
+int ui_ctl_max_scroll(void);
 
 /* the visible items in order, returns their count */
 int ui_items(const MenuView *v, int out[ITEM_COUNT]);
