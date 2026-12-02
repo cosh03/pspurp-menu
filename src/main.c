@@ -753,7 +753,10 @@ static int run_menu(int system_first) {
 	char sname[16];
 	sname[0] = 0;
 	if (ags) read_screen_name(sname);
-	int lmouse = is_love ? read_love_mouse() : -1;
+	/* our LÖVE player: by EBOOT path, or (boot file unknown, e.g. started from the launcher in developer mode) by its
+	 * module name */
+	int love = is_love || (linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("Balatro") != NULL);
+	int lmouse = love ? read_love_mouse() : -1;
 	logs("open: pausing");
 	heartbeat = now_ms();
 	in_menu = 1;
