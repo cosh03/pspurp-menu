@@ -80,7 +80,7 @@ static int linked(void *stub) { return stub && ((*(volatile u32 *)stub) >> 26) =
 static char boot_file[160];
 static char root[8] = "ms0:";        /* storage our files live on */
 static char cfg_path[64], log_path[64], launcher[80];
-static int has_launcher, is_ags, model = -1;
+static int has_launcher, is_ags, is_love, model = -1;
 static int paused;                     /* game threads suspended: no file I/O */
 /* the system is going to sleep (our request or the power switch) until resume + 1 s: no I/O of any kind (a
  * Memory Stick write racing the suspend sequence left the PSP blinking green, never asleep) */
@@ -163,6 +163,8 @@ static void find_paths(void) {
 	scat(log_path, "/menu.log");
 	/* our AGS player has the Select+L screen-mode chord */
 	is_ags = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/ags/");
+	/* our LÖVE player (players/love, or a test copy players/love-*) */
+	is_love = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/love");
 }
 
 /* ---- brightness, config ---------------------------------------------------------------------------- */
@@ -465,15 +467,30 @@ static MenuView st_cache;
 
 /* the AGS player's Select+L chord: Select held, then L, then both released (250 ms steps: AGS games can
  * run at 4-10 fps). rest = the mask mode the two buttons go back to (IGNORE while the menu is open). */
-static void inject_screen_chord(int rest) {
+static void inject_chord(u32 second, int rest) {   /* Select held, then `second` pressed and let go */
 	sceKernelDelayThread(150000);
 	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, SCE_CTRL_MASK_APPLY_BUTTONS);
 	sceKernelDelayThread(250000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, SCE_CTRL_MASK_APPLY_BUTTONS);
+	sceCtrlSetButtonIntercept(second, SCE_CTRL_MASK_APPLY_BUTTONS);
 	sceKernelDelayThread(250000);
-	sceCtrlSetButtonIntercept(PSP_CTRL_LTRIGGER, rest);
+	sceCtrlSetButtonIntercept(second, rest);
 	sceKernelDelayThread(150000);
 	sceCtrlSetButtonIntercept(PSP_CTRL_SELECT, rest);
+}
+static void inject_screen_chord(int rest) { inject_chord(PSP_CTRL_LTRIGGER, rest); }
+
+/* ---- LÖVE virtual mouse: the player writes <dev>/PSP/PSPURP/love-mouse.txt ("on" / "off") at start and on every
+ * change; Select+R in the game turns it on / off. Returns 1 on, 0 off, -1 no file (an older player). */
+static int read_love_mouse(void) {
+	if (paused) return -1;
+	char p[80], t[8];
+	scpy(p, root);
+	scat(p, "/PSP/PSPURP/love-mouse.txt");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return -1;
+	int n = sceIoRead(fd, t, sizeof t - 1);
+	sceIoClose(fd);
+	return n >= 2 && t[0] == 'o' && t[1] == 'n';
 }
 
 /* ---- AGS screen mode ------------------------------------------------------------------------------- */
@@ -736,6 +753,7 @@ static int run_menu(int system_first) {
 	char sname[16];
 	sname[0] = 0;
 	if (ags) read_screen_name(sname);
+	int lmouse = is_love ? read_love_mouse() : -1;
 	logs("open: pausing");
 	heartbeat = now_ms();
 	in_menu = 1;
@@ -749,6 +767,8 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	MenuView v;
 	mzero(&v, sizeof v);
 	v.has_screen = ags;
+	v.has_mouse = lmouse >= 0;
+	v.mouse_on = lmouse > 0;
 	scpy(v.screen_name, sname);
 	v.has_back = has_launcher;
 	v.bright_min = b_min;
@@ -901,6 +921,28 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 					scat(line, "', paused ");
 					scat_int(line, nsusp);
 					logs(line);
+					last = pad_now();
+					break;
+				}
+				case ITEM_MOUSE: {
+					/* like Screen mode: the game takes the Select+R chord, then the new state is read back */
+					logs("mouse: resuming the game for the Select+R chord");
+					resume_game();
+					heartbeat = now_ms();
+					inject_chord(PSP_CTRL_RTRIGGER, SCE_CTRL_MASK_IGNORE_BUTTONS);
+					sceKernelDelayThread(400000);
+					int mo = read_love_mouse();
+					if (mo >= 0) v.mouse_on = mo;
+					heartbeat = now_ms();
+					pause_game();
+					sceDisplayWaitVblankStart();
+					sceDisplayWaitVblankStart();
+					copy_game_frame();
+					ui_draw_panel(panel_buf, &v);
+					ui_blit_panel(ov_draw, panel_buf);
+					ov_flush();
+					drawn = v;
+					logs(v.mouse_on ? "mouse: now on" : "mouse: now off");
 					last = pad_now();
 					break;
 				}

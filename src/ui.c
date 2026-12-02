@@ -88,6 +88,7 @@ int ui_items(const MenuView *v, int out[ITEM_COUNT]) {
 	int n = 0;
 	for (int i = 0; i < ITEM_COUNT; i++) {
 		if (i == ITEM_SCREEN && !v->has_screen) continue;
+		if (i == ITEM_MOUSE && !v->has_mouse) continue;
 		out[n++] = i;
 	}
 	return n;
@@ -140,6 +141,7 @@ static const char *label(const MenuView *v, int item) {
 		}
 		return b;
 	}
+	case ITEM_MOUSE: return v->mouse_on ? "Mouse cursor: On" : "Mouse cursor: Off";
 	case ITEM_BACK: return v->has_back ? "Back to PSPURP" : "Quit to XMB";
 	case ITEM_SLEEP: return "Sleep";
 	default: return "System menu";
@@ -249,6 +251,8 @@ static void draw(uint16_t *d, const MenuView *v) {
 		text(d, PX + 12, fy, "X opens the system HOME menu", 1, C_DIM);
 	else if (v->sel == ITEM_SCREEN)
 		text(d, PX + 12, fy, "Tip: Select + L switches this during play", 1, C_DIM);
+	else if (v->sel == ITEM_MOUSE)
+		text(d, PX + 12, fy, "Tip: Select + R switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)
 		text(d, PX + 12, fy, "<- -> fine   L R big steps   O resume", 1, C_DIM);
 	else if (v->sel == ITEM_VOLUME)

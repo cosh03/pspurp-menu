@@ -15,8 +15,8 @@
 /* PSP display pixel formats (PspDisplayPixelFormats) */
 enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
 
-/* menu items; ITEM_SCREEN only shows for our AGS player */
-enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
+/* menu items; ITEM_SCREEN only shows for our AGS player, ITEM_MOUSE for our LÖVE player */
+enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_MOUSE, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM, ITEM_COUNT };
 
 typedef struct {
 	int hour, minute;        /* -1 = unknown */
@@ -29,6 +29,8 @@ typedef struct {
 	int bright, bright_min, bright_max;  /* bright -1 = unknown */
 	int sel;                 /* selected item (ITEM_*) */
 	int has_screen;          /* show "Screen mode" */
+	int has_mouse;           /* show "Mouse cursor" (LÖVE player) */
+	int mouse_on;            /* its state, from the player's love-mouse.txt */
 	int system_wait;         /* "press HOME for the system menu" state */
 	int has_back;            /* launcher found */
 	char screen_name[16];    /* current AGS screen mode ("" = unknown) */
