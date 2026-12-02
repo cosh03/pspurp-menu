@@ -3,3 +3,4 @@ out/
 *.elf
 src/exports.c
 *.prx
+local.env

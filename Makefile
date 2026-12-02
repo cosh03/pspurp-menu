@@ -1,4 +1,4 @@
-# PSPURP menu: kernel PRX for PRO / ARK-4 (built on moonfall: ./build.sh)
+# PSPURP menu: kernel PRX for PRO / ARK-4 (built on the build host: ./build.sh)
 TARGET = pspurp_menu
 OBJS = src/main.o src/ui.o src/font8x8.o src/icons.o src/exports.o src/pspurp_remote.o
 

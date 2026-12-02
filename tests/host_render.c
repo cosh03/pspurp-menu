@@ -1,4 +1,4 @@
-/* Host tests for the drawing + config code (gcc + ASan on moonfall): checks, plus PPM renders in out/. */
+/* Host tests for the drawing + config code (gcc + ASan on the build host): checks, plus PPM renders in out/. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

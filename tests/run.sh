@@ -1,5 +1,5 @@
 #!/bin/bash
-# host tests (moonfall): gcc + ASan/UBSan build of the drawing code, PNG renders in out/
+# host tests (build host): gcc + ASan/UBSan build of the drawing code, PNG renders in out/
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p out

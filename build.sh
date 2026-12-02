@@ -1,8 +1,10 @@
 #!/bin/bash
-# moonfall: build pspurp_menu.prx, run the host tests
+# build host: build pspurp_menu.prx, run the host tests
 set -e
 cd "$(dirname "$0")"
-export PSPDEV=${PSPDEV:-$HOME/psp-easyrpg/tc/pspdev}
+ROOT=$(cd "$(dirname "$0")" && pwd)
+[ -f "$ROOT/local.env" ] && . "$ROOT/local.env"
+export PSPDEV=${PSPDEV:-/usr/local/pspdev}
 export PATH=$PSPDEV/bin:$PATH
 make -s clean >/dev/null 2>&1 || true
 make -s 2>&1 | grep -v "^psp-" || true

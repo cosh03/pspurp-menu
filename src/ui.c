@@ -13,7 +13,7 @@
 #define ROW_Y (PY + 60)
 #define ROW_H 19
 
-/* palette: theme.h, generated from ~/psp-easyrpg/pspurp-theme/theme.json (shared with the launcher and the PC app) */
+/* palette: theme.h, generated from ../pspurp-theme/theme.json (shared with the launcher and the PC app) */
 static const uint16_t C_BG = TH_BG_565;
 static const uint16_t C_EDGE = TH_EDGE_565;
 static const uint16_t C_TEXT = TH_TEXT_565;
