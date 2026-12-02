@@ -646,8 +646,8 @@ static int sfo_title(const char *p, u32 off, char *out, int max) {
 
 /* our players (module names) -> the game is the launcher's last one (state.txt) */
 static int pspurp_player_running(void) {
-	static const char *names[] = { "PSPURP AGS", "Balatro", "FAKE08", "BitsyPSP", "EasyRPG Player", "TIC80",
-		"RetroArch" };
+	static const char *names[] = { "PSPURP AGS", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "EasyRPG Player",
+		"TIC80", "RetroArch" };
 	if (!linked((void *)sceKernelFindModuleByName)) return 0;
 	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
 		if (sceKernelFindModuleByName(names[i])) return 1;
@@ -773,8 +773,9 @@ static int run_menu(int system_first) {
 	sname[0] = 0;
 	if (ags) read_screen_name(sname);
 	/* our LÖVE player: by EBOOT path, or (boot file unknown, e.g. started from the launcher in developer mode) by its
-	 * module name */
-	int love = is_love || (linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("Balatro") != NULL);
+	 * module name ("PSPURP LOVE"; "Balatro" = LÖVE players built before the rename) */
+	int love = is_love || (linked((void *)sceKernelFindModuleByName) &&
+		(sceKernelFindModuleByName("PSPURP LOVE") != NULL || sceKernelFindModuleByName("Balatro") != NULL));
 	int lmouse = love ? read_love_mouse() : -1;
 	logs("open: pausing");
 	heartbeat = now_ms();
