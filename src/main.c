@@ -565,10 +565,21 @@ static void read_screen_name(char *out) {
 	out[k] = 0;
 }
 
+/* a player module by name. C++ players get their name stringized by PSP_MODULE_INFO ("\"FAKE08\"" with the
+ * quotes: fake08, AGS, EasyRPG), so the quoted form is tried too. */
+static int module_loaded(const char *name) {
+	if (!linked((void *)sceKernelFindModuleByName)) return 0;
+	if (sceKernelFindModuleByName(name)) return 1;
+	char q[48] = "\"";
+	if (slen(name) > 40) return 0;
+	scat(scat(q, name), "\"");
+	return sceKernelFindModuleByName(q) != NULL;
+}
+
 /* our AGS player is the running game: by EBOOT path, or (PSPLink) by its module name */
 static int ags_running(void) {
 	if (is_ags) return 1;
-	return linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPURP AGS") != NULL;
+	return module_loaded("PSPURP AGS");
 }
 
 /* ---- "The Cabin . AGS" under the title -------------------------------------------------------------- */
@@ -650,9 +661,8 @@ static int sfo_title(const char *p, u32 off, char *out, int max) {
 static int pspurp_player_running(void) {
 	static const char *names[] = { "PSPURP AGS", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "EasyRPG Player",
 		"TIC80", "RetroArch" };
-	if (!linked((void *)sceKernelFindModuleByName)) return 0;
 	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
-		if (sceKernelFindModuleByName(names[i])) return 1;
+		if (module_loaded(names[i])) return 1;
 	return 0;
 }
 
@@ -800,8 +810,7 @@ static int run_menu(int system_first) {
 	if (ags) read_screen_name(sname);
 	/* our LÖVE player: by EBOOT path, or (boot file unknown, e.g. started from the launcher in developer mode) by its
 	 * module name ("PSPURP LOVE"; "Balatro" = LÖVE players built before the rename) */
-	int love = is_love || (linked((void *)sceKernelFindModuleByName) &&
-		(sceKernelFindModuleByName("PSPURP LOVE") != NULL || sceKernelFindModuleByName("Balatro") != NULL));
+	int love = is_love || (module_loaded("PSPURP LOVE") || module_loaded("Balatro"));
 	int lmouse = love ? read_love_mouse() : -1;
 	int has_ctl = load_controls();
 	ui_set_controls(has_ctl ? &ctl : 0);
