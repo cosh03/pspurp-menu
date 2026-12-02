@@ -85,6 +85,18 @@ static int paused;                     /* game threads suspended: no file I/O */
 /* the system is going to sleep (our request or the power switch) until resume + 1 s: no I/O of any kind (a
  * Memory Stick write racing the suspend sequence left the PSP blinking green, never asleep) */
 static volatile int power_quiet;
+/* PSPLink's console (Kprintf / fd 1 -> usbhostfs) only on a settled link: USB connection established (0x002)
+ * for 1.5 s in a row, and not until 3 s after a wake. Writing to it while the link was coming back up after a
+ * resume powered the PSP off (the same as host0: during the link bring-up at boot). */
+static volatile unsigned tty_up_since, tty_wake_t;
+static int tty_ok(void) {
+	if (power_quiet) return 0;
+	unsigned t = now_ms();
+	if (tty_wake_t && t - tty_wake_t < 3000) { tty_up_since = 0; return 0; }
+	if (!(sceUsbGetState() & 0x002)) { tty_up_since = 0; return 0; }
+	if (!tty_up_since) tty_up_since = t | 1;
+	return t - tty_up_since >= 1500;
+}
 static unsigned t_quiet_end;
 static char logbuf[1536];
 static int loglen, log_started;
@@ -100,8 +112,9 @@ static void logs(const char *msg) {
 	scat_int(s, (int)(now_ms() / 100));   /* tenths of a second since boot */
 	scat(s, "] ");
 	if (slen(msg) < 200) scat(s, msg);
-	if (!power_quiet && linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
-	if (!power_quiet) {
+	int tty = tty_ok();
+	if (tty && linked((void *)Kprintf)) Kprintf("pspurp_menu: %s\n", s);
+	if (tty) {
 		char o[240] = "pspurp_menu: ";
 		scat(o, s);
 		scat(o, "\n");
@@ -379,10 +392,11 @@ static volatile int power_flags;
 #define HOSTFS_DRIVER "USBHostFSDriver"
 #define HOSTFS_PID 0x1C9
 static int dev_mode;
+static int dev_link_owner;   /* 1 in games; 0 in the launcher (it stops / restarts the link itself) */
 static volatile int dev_usb_down, dev_usb_codes[3];
 static unsigned dev_resume_t;
 static void dev_usb_stop(void) {
-	if (!dev_mode || dev_usb_down || !linked((void *)sceKernelFindModuleByName) || !sceKernelFindModuleByName("PSPLINK")) return;
+	if (!dev_mode || !dev_link_owner || dev_usb_down || !linked((void *)sceKernelFindModuleByName) || !sceKernelFindModuleByName("PSPLINK")) return;
 	pspurp_remote_pause(1);
 	dev_usb_codes[0] = sceUsbDeactivate(HOSTFS_PID);
 	dev_usb_codes[1] = sceUsbStop(HOSTFS_DRIVER, 0, 0);
@@ -408,10 +422,15 @@ static int power_cb(int unknown, int flags, void *arg) {
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
 		power_suspending = 1;
 		power_quiet = 1;
+		pspurp_remote_pause(1);   /* host0: polling stops now, not on the next main-loop pass */
 		dev_usb_stop();
 	}
 	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
-	if (flags & PSP_POWER_CB_RESUME_COMPLETE) { power_suspending = 0; power_resumed = 1; dev_resume_t = now_ms(); }
+	if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+		power_suspending = 0; power_resumed = 1;
+		dev_resume_t = tty_wake_t = now_ms() | 1;
+		tty_up_since = 0;
+	}
 	return 0;
 }
 
@@ -1187,7 +1206,9 @@ static void dev_psplink(void) {
 	if (!exists(p)) return;
 	dev_mode = 1;
 	pspurp_remote_set_log(owner_log);   /* owner start/stop in menu.log (the status file is the game's) */
+	dev_link_owner = 1;
 	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/")) {
+		dev_link_owner = 0;   /* the launcher / PSPLink own the link and its sleep handling */
 		pspurp_remote_start(1);
 		return;
 	}
@@ -1301,10 +1322,13 @@ static int main_thread(SceSize args, void *argp) {
 		 * stop it, the stale link is stopped here first) */
 		if (dev_mode && dev_resume_t && now_ms() - dev_resume_t >= 1200) {
 			dev_resume_t = 0;
-			if (!dev_usb_down) dev_usb_stop();
-			if (dev_usb_down) dev_usb_restart();
+			if (dev_link_owner) {
+				if (!dev_usb_down) dev_usb_stop();
+				if (dev_usb_down) dev_usb_restart();
+			}
 		}
-		pspurp_remote_pause(power_quiet || dev_usb_down);
+		/* remote input (host0:) not until 3 s after a wake; it then still wants the link up 1.5 s */
+		pspurp_remote_pause(power_quiet || dev_usb_down || (tty_wake_t && now_ms() - tty_wake_t < 3000));
 		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
 			power_quiet = 0;
 			logs("power: quiet timed out (no suspend happened)");
