@@ -1641,7 +1641,7 @@ static int hello_build(char *b) {
 	scat(b, "\neboot=");
 	scat(b, boot_file[0] && slen(boot_file) < 200 ? boot_file : "-");
 	scat(b, "\ncard_free_mb=");
-	scat_u(b, card_free_mb);
+	if (card_free_mb) scat_u(b, card_free_mb); else scat(b, "-1");   /* 0 = the FAT driver's drifted count: unknown */
 	scat(b, "\ncard_total_mb=");
 	scat_u(b, card_total_mb);
 	int bat = linked((void *)scePowerGetBatteryLifePercent) ? scePowerGetBatteryLifePercent() : -1;
