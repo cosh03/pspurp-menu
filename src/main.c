@@ -863,6 +863,9 @@ static void load_editor(void) {
 	scpy(p, game_dir);
 	scat(p, "/controls-used.txt");
 	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_used(ce, ce->out);
+	scpy(p, game_dir);
+	scat(p, "/controls-game.txt");
+	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_game(ce, ce->out);
 	if (pctl_strieq(ce->engine, "retro")) {
 		scpy(p, game_dir);
 		scat(p, "/controls-rmp.txt");
@@ -885,6 +888,8 @@ static void load_editor(void) {
 	scat_int(line, ce->n_used_raw);
 	scat(line, ", rmp ");
 	scat_int(line, ce->n_rmp);
+	scat(line, ", game ");
+	scat_int(line, ce->n_game);
 	logs(line);
 }
 

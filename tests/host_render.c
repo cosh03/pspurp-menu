@@ -227,6 +227,33 @@ int main(void) {
 	ui_set_editor(&e);
 	ui_draw(ov, &v);
 	save("ctl_retro");
+	/* the game view (Select): rows from controls-game.txt + seen keys; renders map summary, list, bind list */
+	CHECK(pspurp_controls_load(&c, "out/no-such-game", "love") == 0);
+	memset(&e, 0, sizeof e);
+	strcpy(e.engine, "love");
+	ce_set_game(&e, "# x\nkey:up key:down key:left key:right\tid\tArrow keys\tmove\nkey:z key:space\ti\tZ / Space\tjump\n"
+	                "key:x\td\tX key\tshoot at enemies\nkey:escape\td\tEsc key\t\n");
+	ce_set_seen(&e, "j\nk\n");
+	strcpy(c.act[PCTL_CROSS], "pad:a key:space");
+	strcpy(c.act[PCTL_START], "key:escape");
+	ce_init(&e, &c);
+	CHECK(e.n_game == 6 && ce_game_unmapped(&e) == 4);
+	ui_set_editor(&e);
+	e.edits = 0;
+	ui_draw(ov, &v);
+	save("ctl_game_summary");
+	ce_key(&e, 0x1);
+	CHECK(e.view == CE_VIEW_GAME);
+	ui_draw(ov, &v);
+	save("ctl_game");
+	ce_key(&e, 0x4000);
+	CHECK(e.list == CE_LIST_BIND);
+	ui_draw(ov, &v);
+	save("ctl_game_bind");
+	ce_key(&e, 0x4000);                            /* D-pad */
+	CHECK(ce_game_unmapped(&e) == 3);
+	ui_draw(ov, &v);
+	save("ctl_game_after");
 	free(src);
 	ui_set_editor(0);
 

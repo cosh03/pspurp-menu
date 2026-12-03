@@ -20,10 +20,19 @@
 #define CE_MAX_RMP 4
 #define CE_OUT_MAX 4096
 #define CE_LIST_VIS 11           /* list rows the page shows */
+#define CE_MAX_GAME 24           /* game view rows (games/<id>/controls-game.txt + seen keys) */
+#define CE_GAME_VIS 9            /* game view rows the page shows */
 
 /* cursor: 0..PCTL_N-1 = a button on the map, then the rows below it */
 enum { CE_ROW_STICK = PCTL_N, CE_ROW_PRESET, CE_ROW_SAVE, CE_ROW_RESET, CE_ROW_SYSTEM, CE_CURSORS };
-enum { CE_LIST_NONE, CE_LIST_PICK, CE_LIST_SYSTEM };
+enum { CE_LIST_NONE, CE_LIST_PICK, CE_LIST_SYSTEM, CE_LIST_BIND };
+enum { CE_VIEW_MAP, CE_VIEW_GAME };             /* Select switches: the button map / the game's controls */
+/* game rows: where they come from (bits) and whether a button sends them */
+enum { CE_SRC_ITCH = 1, CE_SRC_DETECTED = 2, CE_SRC_SEEN = 4 };
+enum { CE_GAME_OK, CE_GAME_PARTIAL, CE_GAME_NONE };
+/* CE_LIST_BIND entries (pick[]): a button 0..PCTL_N-1, or */
+#define CE_BIND_NONE (-1)
+#define CE_BIND_DPAD (-2)
 enum { CE_NONE, CE_CHANGED, CE_BACK };          /* ce_key results */
 /* pick[] entries: -1 Nothing, -2..-25 seen entry -(2+k), -40..-63 used entry -(40+k), >= 0 action */
 #define CE_PICK_NOTHING (-1)
@@ -47,6 +56,10 @@ typedef struct {
 	int n_used_raw;
 	char rmp[CE_MAX_RMP][120];       /* games/<id>/controls-rmp.txt: card-relative .rmp paths */
 	int n_rmp;
+	/* games/<id>/controls-game.txt (ce_set_game): "<actions>\t<sources i/d/p>\t<name>\t<verb>" per line; ce_init
+	 * adds the seen keys no row has (and, without the file, the used ones) */
+	struct { char acts[64]; char name[24]; char verb[24]; unsigned char src; } game[CE_MAX_GAME];
+	int n_game;
 
 	/* editor state */
 	pspurp_controls *c;              /* the mapping being edited */
@@ -59,6 +72,7 @@ typedef struct {
 	int cur, last_btn;
 	int list, list_btn, list_sel, list_scroll, list_n;
 	short pick[1 + CE_MAX_SEEN + CE_MAX_USED + CE_MAX_ACTS];
+	int view, g_sel, g_scroll;       /* CE_VIEW_*, the game view's cursor */
 	int dirty_cfg, saved_preset, edits;
 	char msg[48];                    /* one-off footer message after an action */
 	char out[CE_OUT_MAX];            /* text written at close */
@@ -74,7 +88,15 @@ void ce_set_rmp(CtlEdit *e, const char *text);
 /* parse games/<id>/controls-auto.cfg text into e->autoc (filled from its preset; call after e->engine and
  * e->presets are set); returns e->has_auto */
 int ce_set_auto(CtlEdit *e, const char *text);
-/* one press (PSP_CTRL_* bits of the newly pressed buttons) -> CE_* */
+/* games/<id>/controls-game.txt (call before ce_init) */
+void ce_set_game(CtlEdit *e, const char *text);
+/* game view row k: its name ("Arrow keys"), the game's word ("jump", "" unknown), the buttons sending it now
+ * ("Cross", "D-pad", "" none), *src CE_SRC_* bits, *state CE_GAME_*; 0 past the end */
+int ce_game_row(const CtlEdit *e, int k, char *name, int nlen, char *verb, int vlen, char *btns, int blen, int *src,
+                int *state);
+/* how many game rows no button (or not every direction) sends */
+int ce_game_unmapped(const CtlEdit *e);
+/* one press (PSP_CTRL_* bits of the newly pressed buttons) -> CE_*; Select switches the view */
 int ce_key(CtlEdit *e, unsigned pressed);
 /* list rows: label of entry k, *current 1 if it is (part of) the button's current value, *tag CE_TAG_SEEN (the game
  * polled it while playing, no button sends it) / CE_TAG_USED (detection says the game reads it); 0 past the end */

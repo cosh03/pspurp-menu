@@ -545,6 +545,88 @@ static void draw_rows(uint16_t *d, const CtlEdit *e) {
 	}
 }
 
+/* Select view: the game's controls, each with the PSP buttons sending it now (NOT MAPPED in amber) */
+#define GV_Y (PY + 70)
+#define GV_P 11
+static void draw_game(uint16_t *d, const CtlEdit *e, int fy) {
+	char b[96], f[48], name[32], verb[32], btns[64];
+	int src, st;
+	if (e->list == CE_LIST_BIND) {
+		b[0] = 0;
+		cat(cat(cat(b, e->game[e->g_sel].name), e->game[e->g_sel].verb[0] ? " - " : ""), e->game[e->g_sel].verb);
+		fit(f, b, COLS);
+		text(d, PX + 14, PY + 36, f, 1, C_TEXT);
+		fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
+		text(d, PX + 14, PY + 56, "Send it with:", 1, C_ACCENT);
+		for (int r = 0; r < CE_LIST_VIS; r++) {
+			int k = e->list_scroll + r, cur, tag;
+			if (!ce_list_row(e, k, b, sizeof b, &cur, &tag)) break;
+			int y = LIST_Y + r * LIST_P, sel = k == e->list_sel;
+			if (sel) {
+				fill(d, PX + 8, y - 2, PW - 20, LIST_P - 1, C_SEL);
+				fill(d, PX + 8, y - 2, 3, LIST_P - 1, C_ACCENT);
+			}
+			if (cur) text(d, PX + 16, y, "*", 1, C_ACCENT);
+			fit(f, b, COLS - 4);
+			text(d, PX + 26, y, f, 1, sel || cur ? C_TEXT : C_DIM);
+		}
+		text(d, PX + 12, fy, "X set (replaces)   O cancel", 1, C_DIM);
+		return;
+	}
+	int bad = ce_game_unmapped(e);
+	b[0] = 0;
+	if (!e->n_game) cat(b, "Nothing known yet");
+	else if (bad) cat(cat_int(b, bad), " not mapped");
+	else cat(b, "All mapped");
+	text(d, PX + 12, PY + 36, b, 1, bad ? C_WARN : C_DIM);
+	if (e->n_game) {   /* where the selected row comes from, subtly */
+		int s2 = e->game[e->g_sel].src;
+		const char *w = s2 & CE_SRC_ITCH ? "itch page" : s2 & CE_SRC_SEEN ? "seen in play" : "detected";
+		text(d, PX + PW - 12 - text_w(w, 1), PY + 36, w, 1, C_DIM);
+	}
+	fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
+	if (!e->n_game) {
+		text(d, PX + 14, PY + 60, "Detect in the PSPURP app, or play:", 1, C_DIM);
+		text(d, PX + 14, PY + 72, "keys the game asks for show here.", 1, C_DIM);
+	} else {
+		text(d, PX + 14, PY + 56, "Game expects", 1, C_DIM);
+		text(d, PX + PW - 14 - text_w("PSP button", 1), PY + 56, "PSP button", 1, C_DIM);
+	}
+	for (int r = 0; r < CE_GAME_VIS; r++) {
+		int k = e->g_scroll + r;
+		if (!ce_game_row(e, k, name, sizeof name, verb, sizeof verb, btns, sizeof btns, &src, &st)) break;
+		int y = GV_Y + r * GV_P, sel = k == e->g_sel;
+		if (sel) {
+			fill(d, PX + 8, y - 2, PW - 20, GV_P - 1, C_SEL);
+			fill(d, PX + 8, y - 2, 3, GV_P - 1, C_ACCENT);
+		}
+		b[0] = 0;
+		const char *right = st == CE_GAME_NONE ? "NOT MAPPED" : btns;
+		char rb[24];
+		fit(rb, right, 16);
+		int rw = text_w(rb, 1);
+		int left_max = (PW - 40 - rw) / 8;
+		fit(f, name, left_max);
+		int nw = text_w(f, 1);
+		text(d, PX + 16, y, f, 1, sel ? C_TEXT : C_DIM);
+		if (verb[0] && left_max - (nw / 8) > 4) {
+			char vf[32];
+			fit(vf, verb, left_max - nw / 8 - 1);
+			text(d, PX + 16 + nw + 8, y, vf, 1, C_DIM);
+		}
+		text(d, PX + PW - 14 - rw, y, rb, 1, st == CE_GAME_OK ? C_ACCENT : C_WARN);
+	}
+	if (e->n_game > CE_GAME_VIS) {   /* scrollbar */
+		int th = CE_GAME_VIS * GV_P, bh = th * CE_GAME_VIS / e->n_game;
+		int by = GV_Y - 2 + (th - bh) * e->g_scroll / (e->n_game - CE_GAME_VIS);
+		fill(d, PX + PW - 9, GV_Y - 2, 2, th, C_BAR_BG);
+		fill(d, PX + PW - 9, by, 2, bh, C_ACCENT);
+	}
+	const char *hint = e->msg[0] ? e->msg : e->n_game ? "X set button  O back  SELECT map" : "O back   SELECT button map";
+	fit(f, hint, COLS + 2);
+	text(d, PX + 12, fy, f, 1, e->msg[0] ? C_ACCENT : C_DIM);
+}
+
 static void draw_controls(uint16_t *d, const MenuView *v) {
 	const CtlEdit *e = g_ed;
 	const pspurp_controls *c = g_ctl;
@@ -553,7 +635,13 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 	fill(d, PX - 2, PY - 2, PW + 4, PH + 4, C_EDGE);
 	fill(d, PX, PY, PW, PH, C_BG);
 	fill(d, PX, PY, PW, 3, C_EDGE);
-	text(d, PX + 12, PY + 12, "Controls", 2, C_ACCENT);
+	int game_view = e && g_ctl && e->view == CE_VIEW_GAME;
+	text(d, PX + 12, PY + 12, game_view ? "Game controls" : "Controls", 2, C_ACCENT);
+	if (game_view) {
+		fill(d, PX + 10, PY + PH - 22, PW - 20, 1, C_BAR_BG);
+		draw_game(d, e, PY + PH - 16);
+		return;
+	}
 	/* preset name (left), where the mapping comes from / "edited" (right) */
 	int retro = c && pctl_strieq(c->engine, "retro");
 	int dirty = e && e->edits;
@@ -589,8 +677,15 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 	char f[48];
 	fit(f, b, COLS);
 	text(d, PX + 14, INFO_Y, f, 1, e->cur < PCTL_N ? C_TEXT : C_DIM);
-	/* keys the game polled that no button sends */
-	if (e->n_seen) {
+	/* the game view's summary (Select), else the keys the game polled that no button sends */
+	if (e->n_game) {
+		int bad = ce_game_unmapped(e);
+		b[0] = 0;
+		if (bad) cat(cat(cat_int(b, bad), bad == 1 ? " game control" : " game controls"), " not mapped");
+		else cat(b, "Game controls all mapped");
+		text(d, PX + 14, SEEN_Y, b, 1, bad ? C_WARN : C_DIM);
+		text(d, PX + PW - 14 - text_w("SELECT", 1), SEEN_Y, "SELECT", 1, C_ACCENT);
+	} else if (e->n_seen) {
 		char *p = b;
 		*p = 0;
 		p = cat(p, "Game also uses: ");

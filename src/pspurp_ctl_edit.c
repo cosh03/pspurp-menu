@@ -1,6 +1,7 @@
 /* PSPURP controls editor model, see pspurp_ctl_edit.h. Pure C, no libc. Canonical copy in pspurp-launcher. */
 #include "pspurp_ctl_edit.h"
 
+#define B_SELECT 0x1
 #define B_UP 0x10
 #define B_RIGHT 0x20
 #define B_DOWN 0x40
@@ -24,6 +25,10 @@ static int cat_int(char *o, int pos, int len, int v) {
 	if (len > 0) o[pos] = 0;
 	return pos;
 }
+
+/* the game view (defined below with the keys) */
+static void build_game(CtlEdit *e);
+static unsigned row_buttons(const CtlEdit *e, const char *acts);
 
 /* ------------------------------------------------------------------ actions */
 static void add_action(CtlEdit *e, int *pos, const char *act, const char *label) {
@@ -222,6 +227,7 @@ void ce_init(CtlEdit *e, pspurp_controls *c) {
 	if (!e->n_act) fallback_actions(e);
 	sync_pl_sel(e);
 	compute_seen(e);
+	build_game(e);
 	e->cur = e->last_btn = PCTL_CROSS;
 	e->list = CE_LIST_NONE;
 }
@@ -383,6 +389,29 @@ int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *
 		pctl_copy(out, pspurp_controls_system(e->engine, k), len);
 		return 1;
 	}
+	if (e->list == CE_LIST_BIND) {
+		int t = e->pick[k];
+		if (t == CE_BIND_NONE) { pctl_copy(out, "No button", len); return 1; }
+		if (t == CE_BIND_DPAD) {
+			unsigned m = row_buttons(e, e->game[e->g_sel].acts), dp = (1u << PCTL_UP) | (1u << PCTL_DOWN) | (1u << PCTL_LEFT) | (1u << PCTL_RIGHT);
+			*current = (m & dp) == dp;
+			pctl_copy(out, "D-pad (all four)", len);
+			return 1;
+		}
+		char v[80];
+		*current = (row_buttons(e, e->game[e->g_sel].acts) >> t) & 1;
+		int pos = cat(out, cat(out, 0, len, pspurp_ctl_glyphs[t]), len, ": ");
+		const char *val = e->c->act[t], *p = val;
+		pspurp_action a;
+		int n = 0;
+		while (pspurp_action_next(&p, &a)) n++;
+		if (!val[0]) pctl_copy(v, "(default)", sizeof v);
+		else if (pctl_strieq(val, "none")) pctl_copy(v, "Nothing", sizeof v);
+		else if (n == 1) ce_action_text(e, val, v, sizeof v);
+		else pspurp_controls_label(val, v, sizeof v);
+		cat(out, pos, len, v);
+		return 1;
+	}
 	char act[64];
 	entry_act(e, k, act, sizeof act);
 	*current = value_has(e->c->act[e->list_btn], act);
@@ -390,6 +419,253 @@ int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *
 	if (e->pick[k] == CE_PICK_NOTHING) pctl_copy(out, "Nothing", len);
 	else ce_action_text(e, act, out, len);
 	return 1;
+}
+
+/* ------------------------------------------------------------------ the game's controls (Select view) */
+/* the n-th space-separated action of a row ("" past the end) */
+static int row_act(const char *acts, int n, char *out, int len) {
+	const char *p = acts;
+	for (;;) {
+		while (*p == ' ') p++;
+		if (!*p) { out[0] = 0; return 0; }
+		const char *s = p;
+		while (*p && *p != ' ') p++;
+		if (n-- == 0) {
+			int k = 0;
+			while (s < p && k < len - 1) out[k++] = *s++;
+			out[k] = 0;
+			return 1;
+		}
+	}
+}
+
+static int row_has(const char *acts, const char *act) {
+	char b[40];
+	for (int i = 0; row_act(acts, i, b, sizeof b); i++) if (pctl_strieq(b, act)) return 1;
+	return 0;
+}
+
+/* 0 up, 1 down, 2 left, 3 right (W/A/S/D only in a row with all four), -1 not a direction */
+static int dir_of(const char *act, const char *acts) {
+	static const char *const d[4] = { "up", "down", "left", "right" };
+	const char *arg = act;
+	int key = act[0] == 'k' && act[1] == 'e' && act[2] == 'y' && act[3] == ':';
+	if (*arg == '~') arg++;
+	while (*arg && *arg != ':') arg++;
+	if (!*arg) return -1;
+	arg++;
+	if (arg[0] == 'd' && arg[1] == 'p') arg += 2;
+	for (int i = 0; i < 4; i++) if (pctl_strieq(arg, d[i])) return i;
+	if (key && arg[0] && !arg[1] && row_has(acts, "key:w") && row_has(acts, "key:a") && row_has(acts, "key:s")
+	    && row_has(acts, "key:d")) {
+		static const char wasd[4] = { 'w', 's', 'a', 'd' };
+		for (int i = 0; i < 4; i++) if (arg[0] == wasd[i]) return i;
+	}
+	return -1;
+}
+
+static int row_directional(const char *acts) {
+	char b[40];
+	int seen = 0;
+	for (int i = 0; row_act(acts, i, b, sizeof b); i++) { int d = dir_of(b, acts); if (d >= 0) seen |= 1 << d; }
+	return seen == 15;
+}
+
+/* buttons (bit i = act[i], bit 16+i = mouse_act[i]) sending any action of the row */
+static unsigned row_buttons(const CtlEdit *e, const char *acts) {
+	char b[40];
+	unsigned m = 0;
+	for (int i = 0; row_act(acts, i, b, sizeof b); i++) {
+		const char *s = b;
+		pspurp_action a;
+		if (!pspurp_action_next(&s, &a)) continue;
+		for (int k = 0; k < PCTL_N; k++) {
+			if (pspurp_action_has(e->c->act[k], a.kind, a.arg[0] ? a.arg : 0)) m |= 1u << k;
+			if (pspurp_action_has(e->c->mouse_act[k], a.kind, a.arg[0] ? a.arg : 0)) m |= 1u << (16 + k);
+		}
+	}
+	return m;
+}
+
+static int row_state(const CtlEdit *e, const char *acts) {
+	char b[40];
+	int need = 0, have = 0;
+	for (int i = 0; row_act(acts, i, b, sizeof b); i++) {
+		int d = dir_of(b, acts), slot = 1 << (d >= 0 ? d : 4);
+		need |= slot;
+		if (sends_act(e->c, b)) have |= slot;
+	}
+	return have == need ? CE_GAME_OK : have ? CE_GAME_PARTIAL : CE_GAME_NONE;
+}
+
+/* "<actions>\t<sources>\t<name>\t<verb>" lines */
+void ce_set_game(CtlEdit *e, const char *t) {
+	e->n_game = 0;
+	while (t && *t && e->n_game < CE_MAX_GAME) {
+		const char *ls = t;
+		while (*t && *t != '\n') t++;
+		const char *le = t;
+		if (*t) t++;
+		while (le > ls && (le[-1] == '\r' || le[-1] == ' ')) le--;
+		if (ls == le || *ls == '#') continue;
+		char *field[4];
+		int size[4];
+		field[0] = e->game[e->n_game].acts; size[0] = sizeof e->game[0].acts;
+		char src[8];
+		field[1] = src; size[1] = sizeof src;
+		field[2] = e->game[e->n_game].name; size[2] = sizeof e->game[0].name;
+		field[3] = e->game[e->n_game].verb; size[3] = sizeof e->game[0].verb;
+		for (int f = 0; f < 4; f++) {
+			int n = 0;
+			while (ls < le && *ls != '\t') { if (n < size[f] - 1) field[f][n++] = *ls; ls++; }
+			field[f][n] = 0;
+			if (ls < le) ls++;
+		}
+		if (!e->game[e->n_game].acts[0]) continue;
+		unsigned char bits = 0;
+		for (const char *p = src; *p; p++) bits |= *p == 'i' ? CE_SRC_ITCH : *p == 'd' ? CE_SRC_DETECTED : *p == 'p' ? CE_SRC_SEEN : 0;
+		e->game[e->n_game].src = bits ? bits : CE_SRC_DETECTED;
+		if (!e->game[e->n_game].name[0]) pctl_copy(e->game[e->n_game].name, e->game[e->n_game].acts, sizeof e->game[0].name);
+		e->n_game++;
+	}
+}
+
+/* a seen / used entry no row has becomes a row of its own */
+static void game_add_raw(CtlEdit *e, const char *raw, unsigned char src) {
+	char act[40];
+	raw_act(raw, act, sizeof act);
+	for (int k = 0; k < e->n_game; k++)
+		if (row_has(e->game[k].acts, act)) { e->game[k].src |= src; return; }
+	if (e->n_game >= CE_MAX_GAME) return;
+	pctl_copy(e->game[e->n_game].acts, act, sizeof e->game[0].acts);
+	ce_action_text(e, act, e->game[e->n_game].name, sizeof e->game[0].name);
+	e->game[e->n_game].verb[0] = 0;
+	e->game[e->n_game].src = src;
+	e->n_game++;
+}
+
+static void build_game(CtlEdit *e) {
+	if (!e->n_game)
+		for (int k = 0; k < e->n_used_raw; k++) game_add_raw(e, e->used_raw[k], CE_SRC_DETECTED);
+	for (int k = 0; k < e->n_seen_raw; k++) game_add_raw(e, e->seen_raw[k], CE_SRC_SEEN);
+}
+
+static int add_word(char *o, int pos, int len, const char *w) {
+	if (pos) pos = cat(o, pos, len, " ");
+	return cat(o, pos, len, w);
+}
+
+static int buttons_text(char *o, int len, unsigned m) {
+	int pos = 0;
+	o[0] = 0;
+	unsigned dpad = (1u << PCTL_UP) | (1u << PCTL_DOWN) | (1u << PCTL_LEFT) | (1u << PCTL_RIGHT);
+	if ((m & dpad) == dpad) { pos = add_word(o, pos, len, "D-pad"); m &= ~dpad; }
+	for (int k = 0; k < PCTL_N; k++) if (m & (1u << k)) pos = add_word(o, pos, len, pspurp_ctl_glyphs[k]);
+	if (m >> 16) {
+		pos = add_word(o, pos, len, "(mouse:");
+		for (int k = 0; k < PCTL_N; k++) if (m & (1u << (16 + k))) pos = add_word(o, pos, len, pspurp_ctl_glyphs[k]);
+		pos = cat(o, pos, len, ")");
+	}
+	return pos;
+}
+
+int ce_game_row(const CtlEdit *e, int k, char *name, int nlen, char *verb, int vlen, char *btns, int blen, int *src,
+                int *state) {
+	if (k < 0 || k >= e->n_game) return 0;
+	pctl_copy(name, e->game[k].name, nlen);
+	pctl_copy(verb, e->game[k].verb, vlen);
+	buttons_text(btns, blen, row_buttons(e, e->game[k].acts));
+	*src = e->game[k].src;
+	*state = row_state(e, e->game[k].acts);
+	return 1;
+}
+
+int ce_game_unmapped(const CtlEdit *e) {
+	int n = 0;
+	for (int k = 0; k < e->n_game; k++) n += row_state(e, e->game[k].acts) != CE_GAME_OK;
+	return n;
+}
+
+/* value v without action act (and without its held form); "none" when nothing is left */
+static void value_remove(char *v, const char *act) {
+	char out[PCTL_ACT_LEN];
+	const char *p = v;
+	int pos = 0;
+	const char *bare = *act == '~' ? act + 1 : act;
+	out[0] = 0;
+	for (;;) {
+		while (*p == ' ') p++;
+		if (!*p) break;
+		char tok[64];
+		int n = 0;
+		while (*p && *p != ' ') { if (n < (int)sizeof tok - 1) tok[n++] = *p; p++; }
+		tok[n] = 0;
+		if (pctl_strieq(tok[0] == '~' ? tok + 1 : tok, bare)) continue;
+		if (pos) pos = cat(out, pos, sizeof out, " ");
+		pos = cat(out, pos, sizeof out, tok);
+	}
+	pctl_copy(v, pos ? out : "none", PCTL_ACT_LEN);
+}
+
+static void open_bind(CtlEdit *e) {
+	int n = 0;
+	const char *acts = e->game[e->g_sel].acts;
+	if (row_directional(acts)) e->pick[n++] = CE_BIND_DPAD;
+	for (int k = 0; k < PCTL_N; k++) e->pick[n++] = (short)k;
+	e->pick[n++] = CE_BIND_NONE;
+	e->list = CE_LIST_BIND;
+	e->list_n = n;
+	e->list_sel = 0;
+	unsigned m = row_buttons(e, acts);
+	for (int k = 0; k < n; k++) if (e->pick[k] >= 0 && (m & (1u << e->pick[k]))) { e->list_sel = k; break; }
+	e->list_scroll = e->list_sel > CE_LIST_VIS / 2 ? e->list_sel - CE_LIST_VIS / 2 : 0;
+	if (e->list_scroll > n - CE_LIST_VIS) e->list_scroll = n - CE_LIST_VIS > 0 ? n - CE_LIST_VIS : 0;
+}
+
+static void do_bind(CtlEdit *e, int target) {
+	const char *acts = e->game[e->g_sel].acts;
+	char b[40];
+	if (target == CE_BIND_NONE) {
+		for (int i = 0; row_act(acts, i, b, sizeof b); i++)
+			for (int k = 0; k < PCTL_N; k++) {
+				if (e->c->act[k][0]) value_remove(e->c->act[k], b);
+				if (e->c->mouse_act[k][0]) {
+					value_remove(e->c->mouse_act[k], b);
+					if (pctl_strieq(e->c->mouse_act[k], "none")) e->c->mouse_act[k][0] = 0;
+				}
+			}
+		pctl_copy(e->msg, "No button sends it now", sizeof e->msg);
+	} else if (target == CE_BIND_DPAD) {
+		static const int btn[4] = { PCTL_UP, PCTL_DOWN, PCTL_LEFT, PCTL_RIGHT };
+		for (int i = 0; row_act(acts, i, b, sizeof b); i++) {
+			int d = dir_of(b, acts);
+			if (d >= 0) pctl_copy(e->c->act[btn[d]], b, PCTL_ACT_LEN);
+		}
+		pctl_copy(e->msg, "Now on the d-pad", sizeof e->msg);
+	} else {
+		row_act(acts, 0, b, sizeof b);
+		pctl_copy(e->c->act[target], b, PCTL_ACT_LEN);
+		cat(e->msg, cat(e->msg, 0, sizeof e->msg, "Now on "), sizeof e->msg, pspurp_ctl_glyphs[target]);
+	}
+	changed(e);
+}
+
+static int game_key(CtlEdit *e, unsigned pr) {
+	int s = e->g_sel;
+	if (pr & B_CROSS) {
+		if (e->n_game) open_bind(e);
+		return CE_CHANGED;
+	}
+	if (pr & B_UP) s--;
+	if (pr & B_DOWN) s++;
+	if (pr & B_L) s -= CE_GAME_VIS - 1;
+	if (pr & B_R) s += CE_GAME_VIS - 1;
+	if (s > e->n_game - 1) s = e->n_game - 1;
+	if (s < 0) s = 0;
+	e->g_sel = s;
+	if (s < e->g_scroll) e->g_scroll = s;
+	if (s >= e->g_scroll + CE_GAME_VIS) e->g_scroll = s - CE_GAME_VIS + 1;
+	return CE_CHANGED;
 }
 
 /* ------------------------------------------------------------------ keys */
@@ -424,7 +700,8 @@ static int list_key(CtlEdit *e, unsigned pr) {
 	if (s < e->list_scroll) e->list_scroll = s;
 	if (s >= e->list_scroll + CE_LIST_VIS) e->list_scroll = s - CE_LIST_VIS + 1;
 	if (pr & B_CROSS) {
-		if (e->list == CE_LIST_PICK && e->list_n > 0) {
+		if (e->list == CE_LIST_BIND && e->list_n > 0) do_bind(e, e->pick[s]);
+		else if (e->list == CE_LIST_PICK && e->list_n > 0) {
 			char act[64];
 			entry_act(e, s, act, sizeof act);
 			pctl_copy(e->c->act[e->list_btn], act, PCTL_ACT_LEN);
@@ -440,6 +717,8 @@ int ce_key(CtlEdit *e, unsigned pr) {
 	if (e->list) return list_key(e, pr);
 	e->msg[0] = 0;
 	if (pr & B_CIRCLE) return CE_BACK;
+	if (pr & B_SELECT) { e->view = e->view == CE_VIEW_GAME ? CE_VIEW_MAP : CE_VIEW_GAME; return CE_CHANGED; }
+	if (e->view == CE_VIEW_GAME) return game_key(e, pr);
 	int c = e->cur;
 	if (c < PCTL_N) {
 		int d = pr & B_UP ? 0 : pr & B_DOWN ? 1 : pr & B_LEFT ? 2 : pr & B_RIGHT ? 3 : -1;
