@@ -1,7 +1,7 @@
 /* PSPURP controls editor model: the Controls page of the HOME menu (in-game) and of the launcher (game details).
  * Canonical copy: pspurp-launcher/src/pspurp_ctl_edit.{c,h}; identical copy in pspurp-menu/src. Keep them identical.
  * Pure C, no PSP calls, no libc, no big stack buffers (the menu is a kernel module with a small stack): the caller
- * reads the card files into a CtlEdit (presets.cfg, actions-<engine>.txt; ce_set_auto / ce_set_seen / ce_set_rmp
+ * reads the card files into a CtlEdit (presets.cfg, actions-<engine>.txt; ce_set_auto / ce_set_seen / ce_set_used / ce_set_rmp
  * for the game's files), ce_init, feeds key presses to ce_key, draws from the state, and writes controls.cfg
  * (pspurp_controls_format), presets.cfg (e->presets when e->saved_preset) and the .rmp files (ce_rmp_text) with
  * pspurp_controls_write_file. The menu keeps its CtlEdit in the overlay allocation, the launcher in a static. */
@@ -15,6 +15,8 @@
 #define CE_MAX_ACTS 200
 #define CE_MAX_PRESETS 32
 #define CE_MAX_SEEN 12
+#define CE_SEEN_RAW 24
+#define CE_MAX_USED 24
 #define CE_MAX_RMP 4
 #define CE_OUT_MAX 4096
 #define CE_LIST_VIS 11           /* list rows the page shows */
@@ -23,7 +25,12 @@
 enum { CE_ROW_STICK = PCTL_N, CE_ROW_PRESET, CE_ROW_SAVE, CE_ROW_RESET, CE_ROW_SYSTEM, CE_CURSORS };
 enum { CE_LIST_NONE, CE_LIST_PICK, CE_LIST_SYSTEM };
 enum { CE_NONE, CE_CHANGED, CE_BACK };          /* ce_key results */
-#define CE_PICK_NOTHING (-1)                     /* pick[] entries: -1 Nothing, <= -2 seen key -(2+k), >= 0 action */
+/* pick[] entries: -1 Nothing, -2..-25 seen entry -(2+k), -40..-63 used entry -(40+k), >= 0 action */
+#define CE_PICK_NOTHING (-1)
+#define CE_PICK_SEEN (-2)
+#define CE_PICK_USED (-40)
+/* ce_list_row tags */
+enum { CE_TAG_NONE, CE_TAG_SEEN, CE_TAG_USED };
 
 typedef struct {
 	/* filled by the caller from the card (before pausing), then ce_init */
@@ -34,8 +41,10 @@ typedef struct {
 	int has_actions_file;
 	pspurp_controls autoc;           /* games/<id>/controls-auto.cfg, filled from its preset */
 	int has_auto;
-	char seen_raw[16][25];           /* games/<id>/controls-seen.txt keys */
+	char seen_raw[CE_SEEN_RAW][25];  /* games/<id>/controls-seen.txt: bare names are keys, else whole actions */
 	int n_seen_raw;
+	char used_raw[CE_MAX_USED][25];  /* games/<id>/controls-used.txt: actions the game reads (app detection) */
+	int n_used_raw;
 	char rmp[CE_MAX_RMP][120];       /* games/<id>/controls-rmp.txt: card-relative .rmp paths */
 	int n_rmp;
 
@@ -46,10 +55,10 @@ typedef struct {
 	unsigned short act_off[CE_MAX_ACTS], lab_off[CE_MAX_ACTS];
 	struct { char id[40]; char name[48]; } pl[CE_MAX_PRESETS];
 	int npl, pl_sel;
-	int seen[CE_MAX_SEEN], n_seen;   /* seen_raw keys no button sends */
+	int seen[CE_MAX_SEEN], n_seen;   /* seen_raw entries no button sends */
 	int cur, last_btn;
 	int list, list_btn, list_sel, list_scroll, list_n;
-	short pick[1 + CE_MAX_SEEN + CE_MAX_ACTS];
+	short pick[1 + CE_MAX_SEEN + CE_MAX_USED + CE_MAX_ACTS];
 	int dirty_cfg, saved_preset, edits;
 	char msg[48];                    /* one-off footer message after an action */
 	char out[CE_OUT_MAX];            /* text written at close */
@@ -57,16 +66,21 @@ typedef struct {
 
 /* parse the actions file (or build a small list from the engine's presets), list the presets, seen keys */
 void ce_init(CtlEdit *e, pspurp_controls *c);
-/* parse a "key per line" text (controls-seen.txt) / "path per line" text (controls-rmp.txt) into e */
+/* parse a "key or action per line" text (controls-seen.txt), an "action per line" text (controls-used.txt) /
+ * "path per line" text (controls-rmp.txt) into e */
 void ce_set_seen(CtlEdit *e, const char *text);
+void ce_set_used(CtlEdit *e, const char *text);
 void ce_set_rmp(CtlEdit *e, const char *text);
 /* parse games/<id>/controls-auto.cfg text into e->autoc (filled from its preset; call after e->engine and
  * e->presets are set); returns e->has_auto */
 int ce_set_auto(CtlEdit *e, const char *text);
 /* one press (PSP_CTRL_* bits of the newly pressed buttons) -> CE_* */
 int ce_key(CtlEdit *e, unsigned pressed);
-/* list rows: label of entry k, 1 if it is (part of) the button's current value; returns 0 past the end */
-int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *seen);
+/* list rows: label of entry k, *current 1 if it is (part of) the button's current value, *tag CE_TAG_SEEN (the game
+ * polled it while playing, no button sends it) / CE_TAG_USED (detection says the game reads it); 0 past the end */
+int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *tag);
+/* label of seen entry k (0..n_seen-1: the ones no button sends), for a "Game also uses" line */
+void ce_seen_text(const CtlEdit *e, int k, char *out, int len);
 /* label of an action string ("key:space" -> the actions file label, else the short built-in one) */
 void ce_action_text(const CtlEdit *e, const char *act, char *out, int len);
 /* RetroArch remap text for the mapping (the PC app's rmp_text, byte for byte); returns the length */

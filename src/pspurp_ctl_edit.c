@@ -128,15 +128,33 @@ static int sends(const pspurp_controls *c, const char *kind, const char *arg) {
 	return 0;
 }
 
-static void compute_seen(CtlEdit *e) {
-	e->n_seen = 0;
-	for (int k = 0; k < e->n_seen_raw && e->n_seen < CE_MAX_SEEN; k++)
-		if (!sends(e->c, "key", e->seen_raw[k])) e->seen[e->n_seen++] = k;
+/* a seen / used line as an action: a bare name is a key (LOVE writes "j"), else the whole action ("tic:a") */
+static void raw_act(const char *raw, char *act, int len) {
+	int colon = 0;
+	for (const char *p = raw; *p; p++) colon |= *p == ':';
+	if (colon) pctl_copy(act, raw, len);
+	else cat(act, cat(act, 0, len, "key:"), len, raw);
 }
 
-void ce_set_seen(CtlEdit *e, const char *t) {
-	e->n_seen_raw = 0;
-	while (t && *t && e->n_seen_raw < 16) {
+static int sends_act(const pspurp_controls *c, const char *act) {
+	pspurp_action a;
+	if (!pspurp_action_next(&act, &a)) return 0;
+	return sends(c, a.kind, a.arg[0] ? a.arg : 0);
+}
+
+static void compute_seen(CtlEdit *e) {
+	e->n_seen = 0;
+	for (int k = 0; k < e->n_seen_raw && e->n_seen < CE_MAX_SEEN; k++) {
+		char act[40];
+		raw_act(e->seen_raw[k], act, sizeof act);
+		if (!sends_act(e->c, act)) e->seen[e->n_seen++] = k;
+	}
+}
+
+/* one entry per line ('#' comments, at most 24 characters, lower-cased, no duplicates) */
+static int parse_lines(const char *t, char (*out)[25], int max) {
+	int n_out = 0;
+	while (t && *t && n_out < max) {
 		const char *ls = t;
 		while (*t && *t != '\n') t++;
 		const char *le = t;
@@ -144,14 +162,25 @@ void ce_set_seen(CtlEdit *e, const char *t) {
 		while (ls < le && (*ls == ' ' || *ls == '\t')) ls++;
 		while (le > ls && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) le--;
 		if (ls == le || *ls == '#' || le - ls > 24) continue;
-		char *k = e->seen_raw[e->n_seen_raw];
+		char *k = out[n_out];
 		int n = 0;
 		while (ls < le) { char ch = *ls++; k[n++] = ch >= 'A' && ch <= 'Z' ? (char)(ch + 32) : ch; }
 		k[n] = 0;
 		int dup = 0;
-		for (int j = 0; j < e->n_seen_raw; j++) dup |= pctl_streq(e->seen_raw[j], k);
-		if (!dup) e->n_seen_raw++;
+		for (int j = 0; j < n_out; j++) dup |= pctl_streq(out[j], k);
+		if (!dup) n_out++;
 	}
+	return n_out;
+}
+
+void ce_set_seen(CtlEdit *e, const char *t) { e->n_seen_raw = parse_lines(t, e->seen_raw, CE_SEEN_RAW); }
+void ce_set_used(CtlEdit *e, const char *t) { e->n_used_raw = parse_lines(t, e->used_raw, CE_MAX_USED); }
+
+void ce_seen_text(const CtlEdit *e, int k, char *out, int len) {
+	char act[40];
+	if (k < 0 || k >= e->n_seen) { pctl_copy(out, "-", len); return; }
+	raw_act(e->seen_raw[e->seen[k]], act, sizeof act);
+	ce_action_text(e, act, out, len);
 }
 
 void ce_set_rmp(CtlEdit *e, const char *t) {
@@ -292,7 +321,8 @@ static void reset(CtlEdit *e) {
 static void entry_act(const CtlEdit *e, int k, char *act, int len) {
 	int v = e->pick[k];
 	if (v == CE_PICK_NOTHING) pctl_copy(act, "none", len);
-	else if (v <= -2) cat(act, cat(act, 0, len, "key:"), len, e->seen_raw[-(v + 2)]);
+	else if (v <= CE_PICK_USED) raw_act(e->used_raw[CE_PICK_USED - v], act, len);
+	else if (v <= CE_PICK_SEEN) raw_act(e->seen_raw[CE_PICK_SEEN - v], act, len);
 	else pctl_copy(act, e->actions + e->act_off[v], len);
 }
 
@@ -303,17 +333,29 @@ static int value_has(const char *value, const char *act) {
 	return pspurp_action_has(value, a.kind, a.arg[0] ? a.arg : 0);
 }
 
+/* the entry's action is already in pick[0..n) */
+static int picked(const CtlEdit *e, int n, const char *act) {
+	char b[64];
+	for (int j = 1; j < n; j++) {
+		entry_act(e, j, b, sizeof b);
+		if (pctl_strieq(b, act)) return 1;
+	}
+	return 0;
+}
+
+/* Nothing, the seen entries no button sends, the used ones, then every other action of the actions file */
 static void open_pick(CtlEdit *e, int btn) {
 	int n = 0;
+	char act[40];
 	e->pick[n++] = CE_PICK_NOTHING;
-	for (int k = 0; k < e->n_seen; k++) e->pick[n++] = (short)(-2 - e->seen[k]);
-	for (int i = 0; i < e->n_act; i++) {
-		const char *a = e->actions + e->act_off[i];
-		int dup = 0;
-		for (int k = 0; k < e->n_seen; k++)
-			dup |= a[0] == 'k' && a[1] == 'e' && a[2] == 'y' && a[3] == ':' && pctl_strieq(a + 4, e->seen_raw[e->seen[k]]);
-		if (!dup) e->pick[n++] = (short)i;
+	for (int k = 0; k < e->n_seen; k++) e->pick[n++] = (short)(CE_PICK_SEEN - e->seen[k]);
+	for (int k = 0; k < e->n_used_raw; k++) {
+		raw_act(e->used_raw[k], act, sizeof act);
+		if (!picked(e, n, act)) e->pick[n++] = (short)(CE_PICK_USED - k);
 	}
+	int fixed = n;
+	for (int i = 0; i < e->n_act; i++)
+		if (fixed == 1 || !picked(e, fixed, e->actions + e->act_off[i])) e->pick[n++] = (short)i;
 	e->list = CE_LIST_PICK;
 	e->list_btn = btn;
 	e->list_n = n;
@@ -334,8 +376,8 @@ static void open_system(CtlEdit *e) {
 	e->list_sel = e->list_scroll = 0;
 }
 
-int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *seen) {
-	*current = *seen = 0;
+int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *tag) {
+	*current = *tag = 0;
 	if (k < 0 || k >= e->list_n) return 0;
 	if (e->list == CE_LIST_SYSTEM) {
 		pctl_copy(out, pspurp_controls_system(e->engine, k), len);
@@ -344,7 +386,7 @@ int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *
 	char act[64];
 	entry_act(e, k, act, sizeof act);
 	*current = value_has(e->c->act[e->list_btn], act);
-	*seen = e->pick[k] <= -2;
+	*tag = e->pick[k] <= CE_PICK_USED ? CE_TAG_USED : e->pick[k] <= CE_PICK_SEEN ? CE_TAG_SEEN : CE_TAG_NONE;
 	if (e->pick[k] == CE_PICK_NOTHING) pctl_copy(out, "Nothing", len);
 	else ce_action_text(e, act, out, len);
 	return 1;

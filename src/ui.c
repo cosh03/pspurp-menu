@@ -481,17 +481,19 @@ static void draw_list(uint16_t *d, const CtlEdit *e) {
 	else { b[0] = 0; cat(cat(b, pspurp_ctl_glyphs[e->list_btn]), " does:"); }
 	text(d, PX + 14, PY + 56, b, 1, C_ACCENT);
 	for (int r = 0; r < CE_LIST_VIS; r++) {
-		int k = e->list_scroll + r, cur, seen;
-		if (!ce_list_row(e, k, t, sizeof t, &cur, &seen)) break;
+		int k = e->list_scroll + r, cur, tag;
+		if (!ce_list_row(e, k, t, sizeof t, &cur, &tag)) break;
 		int y = LIST_Y + r * LIST_P, sel = e->list == CE_LIST_PICK && k == e->list_sel;
 		if (sel) {
 			fill(d, PX + 8, y - 2, PW - 20, LIST_P - 1, C_SEL);
 			fill(d, PX + 8, y - 2, 3, LIST_P - 1, C_ACCENT);
 		}
 		if (cur) text(d, PX + 16, y, "*", 1, C_ACCENT);
-		fit(b, t, seen ? COLS - 14 : COLS - 4);
+		fit(b, t, tag ? COLS - 14 : COLS - 4);
 		text(d, PX + 26, y, b, 1, sel || e->list == CE_LIST_SYSTEM ? C_TEXT : C_DIM);
-		if (seen) text(d, PX + PW - 16 - text_w("game uses", 1), y, "game uses", 1, C_ACCENT);
+		/* seen: polled while playing, no button sends it; used: detection says the game reads it */
+		const char *mark = tag == CE_TAG_SEEN ? "in play" : "game uses";
+		if (tag) text(d, PX + PW - 16 - text_w(mark, 1), y, mark, 1, tag == CE_TAG_SEEN ? C_ACCENT : C_TEXT);
 	}
 	if (e->list_n > CE_LIST_VIS) {   /* scrollbar */
 		int th = CE_LIST_VIS * LIST_P, bh = th * CE_LIST_VIS / e->list_n;
@@ -583,11 +585,7 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 		p = cat(p, "Game also uses: ");
 		for (int k = 0; k < e->n_seen; k++) {
 			char t[24];
-			pspurp_action a;
-			cat(a.kind, "key");
-			pctl_copy(a.arg, e->seen_raw[e->seen[k]], sizeof a.arg);
-			a.quiet = 0;
-			pspurp_action_label(&a, t, sizeof t);
+			ce_seen_text(e, k, t, sizeof t);
 			if (p - b + 3 + (int)sizeof t > (int)sizeof b) break;
 			if (k) p = cat(p, ", ");
 			p = cat(p, t);
