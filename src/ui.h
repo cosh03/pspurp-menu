@@ -16,9 +16,9 @@
 /* PSP display pixel formats (PspDisplayPixelFormats) */
 enum { FMT_565 = 0, FMT_5551 = 1, FMT_4444 = 2, FMT_8888 = 3 };
 
-/* menu items; ITEM_SCREEN only shows for our AGS player, ITEM_MOUSE for our LÖVE player, ITEM_CONTROLS for any of
- * our players (the in-game controls editor) */
-enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_MOUSE, ITEM_CONTROLS, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM,
+/* menu items; ITEM_SCREEN and ITEM_TEXT only show for our AGS player, ITEM_MOUSE for our LÖVE player, ITEM_CONTROLS
+ * for any of our players (the in-game controls editor) */
+enum { ITEM_RESUME, ITEM_VOLUME, ITEM_BRIGHT, ITEM_SCREEN, ITEM_TEXT, ITEM_MOUSE, ITEM_CONTROLS, ITEM_BACK, ITEM_SLEEP, ITEM_SYSTEM,
        ITEM_COUNT };
 /* pages */
 enum { PAGE_MAIN, PAGE_CONTROLS };
@@ -39,6 +39,8 @@ typedef struct {
 	int system_wait;         /* "press HOME for the system menu" state */
 	int has_back;            /* launcher found */
 	char screen_name[16];    /* current AGS screen mode ("" = unknown) */
+	int has_text;            /* show "Text size" (players that read <game>/display.cfg text_scale) */
+	int text_scale;          /* index into ui_text_scales */
 	int has_controls;        /* show "Controls" (ui_set_controls was given the mapping) */
 	int page;                /* PAGE_* */
 	int ctl_rev;             /* Controls page: bumped on every editor change (redraw) */
@@ -48,6 +50,11 @@ typedef struct {
 void ui_set_controls(const void *controls);
 /* the Controls page editor (NULL = none); kept by pointer, read at draw time */
 void ui_set_editor(const CtlEdit *e);
+
+/* text size values for display.cfg [display] text_scale, and their labels */
+#define UI_TEXT_SCALES 5
+extern const char *const ui_text_scales[UI_TEXT_SCALES];
+extern const char *const ui_text_scale_names[UI_TEXT_SCALES];
 
 /* the visible items in order, returns their count */
 int ui_items(const MenuView *v, int out[ITEM_COUNT]);

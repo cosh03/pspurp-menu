@@ -593,6 +593,61 @@ static void read_screen_name(char *out) {
 	out[k] = 0;
 }
 
+/* ---- text size (AGS: <game>/display.cfg [display] text_scale, see ui_text_scales) ------------------------ */
+
+static int text_pending = -1;   /* index to write when the menu closes, -1 = unchanged */
+
+/* the game's text_scale as an index into ui_text_scales (0 = auto when unset). File I/O: never while paused. */
+static int read_text_scale(void) {
+	if (paused || !game_dir[0]) return 0;
+	char p[120], t[256];
+	scpy(p, game_dir);
+	scat(p, "/display.cfg");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return 0;
+	int n = sceIoRead(fd, t, sizeof t - 1);
+	sceIoClose(fd);
+	if (n <= 0) return 0;
+	t[n] = 0;
+	for (char *q = t; *q; q++) {
+		if (q != t && q[-1] != '\n') continue;
+		const char *k = "text_scale";
+		int i = 0;
+		while (k[i] && q[i] == k[i]) i++;
+		if (k[i]) continue;
+		const char *v = q + i;
+		while (*v == ' ' || *v == '=') v++;
+		for (int j = 0; j < UI_TEXT_SCALES; j++) {
+			const char *w = ui_text_scales[j];
+			int m = 0;
+			while (w[m] && v[m] == w[m]) m++;
+			if (!w[m] && (v[m] == 0 || v[m] == '\r' || v[m] == '\n' || v[m] == ' ' || v[m] == 'x')) return j;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/* after the game runs again: write display.cfg and signal the players (they reload it with controls.cfg) */
+static void save_text_scale(void) {
+	if (text_pending < 0) return;
+	const int idx = text_pending;
+	text_pending = -1;
+	if (power_quiet || power_suspending || !game_dir[0]) { logs("text: not written (suspending / no game)"); return; }
+	char p[120], t[64], line[160];
+	scpy(p, game_dir);
+	scat(p, "/display.cfg");
+	scpy(t, "[display]\ntext_scale=");
+	scat(t, ui_text_scales[idx % UI_TEXT_SCALES]);
+	scat(t, "\n");
+	int r = pspurp_controls_write_file(p, t, slen(t));
+	scpy(line, "text: wrote text_scale=");
+	scat(line, ui_text_scales[idx % UI_TEXT_SCALES]);
+	scat(line, r < 0 ? " FAILED" : " signalled ");
+	if (r >= 0) scat_int(line, pspurp_controls_signal());
+	logs(line);
+}
+
 /* a player module by name. C++ players get their name stringized by PSP_MODULE_INFO ("\"FAKE08\"" with the
  * quotes: fake08, AGS, EasyRPG), so the quoted form is tried too. */
 static int module_loaded(const char *name) {
@@ -957,6 +1012,7 @@ static int run_menu(int system_first) {
 	char sname[16];
 	sname[0] = 0;
 	if (ags) read_screen_name(sname);
+	int tscale = ags ? read_text_scale() : 0;
 	/* our LÖVE player: by EBOOT path, or (boot file unknown, e.g. started from the launcher in developer mode) by its
 	 * module name ("PSPURP LOVE"; "Balatro" = LÖVE players built before the rename) */
 	int love = is_love || (module_loaded("PSPURP LOVE") || module_loaded("Balatro"));
@@ -982,6 +1038,8 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	v.has_controls = has_ctl;
 	v.mouse_on = lmouse > 0;
 	scpy(v.screen_name, sname);
+	v.has_text = ags;
+	v.text_scale = tscale;
 	v.has_back = has_launcher;
 	v.bright_min = b_min;
 	v.bright_max = b_max;
@@ -1085,6 +1143,13 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 		} else if (!v.system_wait) {
 			if (pr & PSP_CTRL_UP) { v.sel = ui_step(&v, -1); dirty = 1; }
 			if (pr & PSP_CTRL_DOWN) { v.sel = ui_step(&v, 1); dirty = 1; }
+			if (v.sel == ITEM_TEXT && (pr & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT | PSP_CTRL_CROSS))) {
+				/* written when the menu closes (no file I/O while the game is paused) */
+				int d = (pr & PSP_CTRL_LEFT) ? UI_TEXT_SCALES - 1 : 1;
+				v.text_scale = (v.text_scale + d) % UI_TEXT_SCALES;
+				text_pending = v.text_scale;
+				dirty = 1;
+			}
 			if (v.sel == ITEM_VOLUME && v.volume >= 0 && linked((void *)sceImposeSetParam)) {
 				int d = 0;
 				if (pr & PSP_CTRL_LEFT) d -= 1;
@@ -1208,6 +1273,7 @@ static void finish(int wait_buttons) {
 	logs(line);
 	rescued = 0;
 	save_controls();   /* the game runs again: file I/O is allowed */
+	save_text_scale();
 	ov_free();
 }
 

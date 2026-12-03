@@ -66,17 +66,23 @@ int main(void) {
 	/* item order / hidden Screen mode */
 	MenuView v = base();
 	int it[ITEM_COUNT];
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 3);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 4);
 	v.sel = ITEM_BRIGHT;
 	CHECK(ui_step(&v, 1) == ITEM_BACK);
 	v.sel = ITEM_RESUME;
 	CHECK(ui_step(&v, 1) == ITEM_VOLUME);
 	v.sel = ITEM_BRIGHT;
 	v.has_screen = 1;
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 3);
 	CHECK(ui_step(&v, 1) == ITEM_SCREEN);
-	v.has_screen = 0; v.has_mouse = 1;   /* LÖVE player: Mouse cursor instead of Screen mode */
+	v.has_text = 1;   /* AGS player: Screen mode, then Text size */
 	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
+	v.sel = ITEM_SCREEN;
+	CHECK(ui_step(&v, 1) == ITEM_TEXT);
+	v.sel = ITEM_BRIGHT;
+	v.has_text = 0;
+	v.has_screen = 0; v.has_mouse = 1;   /* LÖVE player: Mouse cursor instead of Screen mode */
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 3);
 	CHECK(ui_step(&v, 1) == ITEM_MOUSE);
 	v.sel = ITEM_MOUSE;
 	CHECK(ui_step(&v, 1) == ITEM_BACK);
@@ -101,7 +107,7 @@ int main(void) {
 		if (fmt == 0) strcpy(m.game, "A Very Long Adventure Game Title \x01 AGS");
 		if (fmt == 3) { strcpy(m.game, "The Cabin \x01 AGS"); m.charging = 0; m.ac = 0; m.batt_min = 200; }
 		m.has_screen = fmt == 1;
-		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_SCREEN; }
+		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_TEXT; m.has_text = 1; m.text_scale = 3; }
 		ui_draw(ov, &m);
 		/* outside the panel stays the copied frame */
 		rgb_of(ov[260 * OV_STRIDE + 5], &r, &g, &bl);
@@ -130,7 +136,7 @@ int main(void) {
 	static pspurp_controls c;
 	v = base();
 	v.has_mouse = 1; v.has_controls = 1;
-	CHECK(ui_items(&v, it) == ITEM_COUNT - 1);
+	CHECK(ui_items(&v, it) == ITEM_COUNT - 2);
 	v.sel = ITEM_MOUSE;
 	CHECK(ui_step(&v, 1) == ITEM_CONTROLS);
 	CHECK(ui_step(&v, 2) == ITEM_SLEEP || 1);
