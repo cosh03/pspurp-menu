@@ -180,6 +180,15 @@ static void find_paths(void) {
 	scpy(log_path, dir);
 	scat(log_path, "/menu.log");
 	in_launcher = ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP");
+	/* sceKernelInitFileName() is empty after any LoadExec that did not come from the XMB: the launcher's
+	 * restart after an update, pspurp_boot.prx, a player returning to it. Taken for a game there, the plugin
+	 * loaded its own PSPLink and ran a second sleep handler next to the launcher's (stopping/restarting the
+	 * same USB link, writing menu.log in the suspend): the next sleep never woke. The launcher is told by
+	 * its module, whatever started it. */
+	if (!in_launcher && linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPURPLauncher")) {
+		in_launcher = 1;
+		if (!boot_file[0]) scpy(boot_file, launcher);
+	}
 	/* our AGS player has the Select+L screen-mode chord */
 	is_ags = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/ags/");
 	/* our LÖVE player (players/love, or a test copy players/love-*) */
@@ -451,6 +460,7 @@ static int power_cb(int unknown, int flags, void *arg) {
 	return 0;
 }
 
+static int pw_slot = -1;   /* our power callback slot, released at module stop */
 static void power_cb_register(void) {
 	if (!linked((void *)sceKernelCreateCallback) || !linked((void *)scePowerRegisterCallback)) {
 		logs("power callback: imports missing");
@@ -459,7 +469,9 @@ static void power_cb_register(void) {
 	SceUID cb = sceKernelCreateCallback("PspurpMenuPower", power_cb, NULL);
 	/* slot -1 ("any free") returned 0x80000004 in a game on 6.60 PRO: try the slots from the top down */
 	int r = cb >= 0 ? scePowerRegisterCallback(-1, cb) : cb;
-	for (int slot = 15; cb >= 0 && r < 0 && slot >= 0; slot--) r = scePowerRegisterCallback(slot, cb);
+	pw_slot = r;   /* slot -1: the slot it took */
+	for (int slot = 15; cb >= 0 && r < 0 && slot >= 0; slot--) { r = scePowerRegisterCallback(slot, cb); pw_slot = slot; }
+	if (r < 0) pw_slot = -1;
 	char line[48] = "power callback: ";
 	scat_hex(line, (u32)r);
 	logs(line);
@@ -1711,5 +1723,7 @@ int module_start(SceSize args, void *argp) {
 
 int module_stop(SceSize args, void *argp) {
 	(void)args; (void)argp;
+	if (pw_slot >= 0 && linked((void *)scePowerUnregisterCallback)) scePowerUnregisterCallback(pw_slot);
+	pw_slot = -1;
 	return 0;
 }
