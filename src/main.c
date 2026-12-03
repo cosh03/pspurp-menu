@@ -451,35 +451,6 @@ static int (*power_set_sw_mode)(u32 mode);
 static int devpower;            /* marked: the switch powers off */
 static volatile int devpower_off;
 static char devpower_path[64];
-/* when this power cycle began (UTC unix): the RTC minus the system timer (which starts at power-on and stops in
- * a sleep; with the mark set no sleep happens, so it stays put for the whole power cycle) */
-static unsigned power_epoch(void) {
-	unsigned now = pj_unix_now(), up = (unsigned)pj_div(sceKernelGetSystemTimeWide(), 1000000);
-	return now > up ? now - up : 0;
-}
-/* a mark from an earlier power cycle (powered off some other way than our standby): not ours to obey */
-static int devpower_stale(void) {
-	char t[200];
-	SceUID fd = sceIoOpen(devpower_path, PSP_O_RDONLY, 0);
-	int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
-	if (fd >= 0) sceIoClose(fd);
-	t[n > 0 ? n : 0] = 0;
-	unsigned boot = 0, cur = power_epoch();
-	for (int i = 0; i + 5 < n; i++)
-		if ((i == 0 || t[i - 1] == '\n') && t[i] == 'b' && t[i + 1] == 'o' && t[i + 2] == 'o' && t[i + 3] == 't' && t[i + 4] == '=') {
-			for (int k = i + 5; t[k] >= '0' && t[k] <= '9'; k++) boot = boot * 10 + (unsigned)(t[k] - '0');
-			break;
-		}
-	if (!boot || !cur) return 0;   /* an old mark without the time: obeyed as before */
-	int d = (int)(cur - boot);
-	if (d < 0) d = -d;
-	char l[96] = "devpower: mark from power-on ";
-	scat_u(l, boot);
-	scat(l, ", this one ");
-	scat_u(l, cur);
-	logs(l);
-	return d > 120;
-}
 static void devpower_check(void) {
 	if (devpower || !linked((void *)scePowerRequestStandby) || !linked((void *)sctrlHENFindFunction)) return;
 	if (!power_set_sw_mode) power_set_sw_mode = (void *)sctrlHENFindFunction("scePower_Service", "scePower_driver", 0x73785D34);
@@ -487,18 +458,12 @@ static void devpower_check(void) {
 	int link = linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPLINK") != 0;
 	if (!devpower_path[0]) { scpy(devpower_path, root); scat(devpower_path, "/PSP/PSPURP/devpower.txt"); }
 	if (!link && !exists(devpower_path)) return;
-	/* only the old PSPLink sets the mark (pspurp-link sleeps fine); a mark left by an earlier power cycle goes */
-	if (!link && !vsh_mode && !paused && !power_quiet && devpower_stale()) {
-		sceIoRemove(devpower_path);
-		logs("devpower: mark from an earlier power cycle removed: sleep works again");
-		return;
-	}
+	/* only the old PSPLink sets the mark (pspurp-link sleeps fine). It stays until our standby: the system timer
+	 * restarts at every LoadExec, so a power cycle can not be told from it (HW 2026-12-03) */
 	if (link && !vsh_mode && !paused && !power_quiet && !exists(devpower_path)) {
 		SceUID fd = sceIoOpen(devpower_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 		if (fd >= 0) {
-			char t[200] = "PSPLink ran in this power cycle: the power switch turns the PSP off (removed at that power-off).\nboot=";
-			scat_u(t, power_epoch());
-			scat(t, "\n");
+			const char *t = "PSPLink ran in this power cycle: the power switch turns the PSP off (removed at that power-off).\n";
 			sceIoWrite(fd, t, slen(t));
 			sceIoClose(fd);
 		}
@@ -1800,8 +1765,6 @@ static int main_thread(SceSize args, void *argp) {
 	scat(line, root);
 	scat(line, has_launcher ? " launcher yes" : " launcher no");
 	scat(line, is_ags ? " ags yes" : "");
-	scat(line, " epoch ");
-	scat_u(line, power_epoch());
 	scat(line, " brightness ");
 	scat_int(line, get_bright());
 	scat(line, " saved ");
