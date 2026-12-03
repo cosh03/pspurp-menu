@@ -1671,6 +1671,10 @@ static int hello_build(char *b) {
 	scat(b, link_user ? "\nlink_mode=user" : "\nlink_mode=dev");
 	scat(b, "\nrunning=game\ngame=");
 	scat(b, game_id[0] ? game_id : "-");
+	scat(b, "\ngame_dir=");
+	scat(b, game_dir[0] ? game_dir : "-");
+	scat(b, "\neboot=");
+	scat(b, boot_file[0] && slen(boot_file) < 200 ? boot_file : "-");
 	scat(b, "\ncard_free_mb=");
 	scat_u(b, card_free_mb);
 	scat(b, "\ncard_total_mb=");
