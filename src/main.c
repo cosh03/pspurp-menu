@@ -1570,7 +1570,7 @@ static int link_user;        /* ... in user mode */
 static char game_id[48];
 
 static void dev_psplink(void) {
-	char p[80], mk[48], prx[80], args[100];
+	char p[80], mk[48], prx[80], args[220];
 	scpy(p, root);
 	scat(p, "/PSP/GAME/PSPURP/dev.txt");
 	scpy(mk, root);
@@ -1612,7 +1612,12 @@ static void dev_psplink(void) {
 	n += slen("host0:/") + 1;
 	scpy(args + n, "pspurp");   /* our PSPLink fork: no sceKernelExitGame hook, HOME > quit still goes to the XMB */
 	n += slen("pspurp") + 1;
-	if (dev_ours) { scpy(args + n, dev ? "dev" : "user"); n += slen(args + n) + 1; }
+	if (dev_ours) {
+		scpy(args + n, dev ? "dev" : "user");
+		n += slen(args + n) + 1;
+		/* the running game's folder: the link's transfer engine refuses to write into it (XFER.md) */
+		if (game_dir[0]) { scpy(args + n, "busy="); scat(args + n, game_dir); n += slen(args + n) + 1; }
+	}
 	char line[160];
 	SceUID id = sceKernelLoadModule(prx, 0, NULL);
 	int r = id;
@@ -1760,8 +1765,8 @@ static int main_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	sceKernelDelayThread(1500000);
 	find_paths();
+	find_game_dir();   /* before the link: it gets the game's folder as busy= */
 	dev_psplink();
-	find_game_dir();
 	link_prepare();
 	model_range();
 	cfg_load();
