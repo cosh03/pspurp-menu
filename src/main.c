@@ -127,8 +127,11 @@ static void logs(const char *msg) {
 	logbuf[loglen++] = '\n';
 }
 
-static void log_flush(void) {
-	if (vsh_mode || paused || power_quiet || !loglen) return;
+static int in_launcher;   /* loaded in the PSPURP launcher: it logs the sleep itself */
+
+/* force: from the power callback, during the quiet time (one open + write + close, the lines so far) */
+static void log_flush_x(int force) {
+	if (vsh_mode || paused || (power_quiet && !force) || !loglen) return;
 	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
 	SceUID fd = sceIoOpen(log_path, fl, 0777);
 	if (fd >= 0) {
@@ -138,6 +141,7 @@ static void log_flush(void) {
 	}
 	loglen = 0;
 }
+static void log_flush(void) { log_flush_x(0); }
 
 static int exists(const char *p) {
 	SceIoStat st;
@@ -175,6 +179,7 @@ static void find_paths(void) {
 	scat(cfg_path, "/menu.cfg");
 	scpy(log_path, dir);
 	scat(log_path, "/menu.log");
+	in_launcher = ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP");
 	/* our AGS player has the Select+L screen-mode chord */
 	is_ags = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/ags/");
 	/* our LÖVE player (players/love, or a test copy players/love-*) */
@@ -381,7 +386,10 @@ static void wait_release(u32 mask, unsigned max_ms) {
 
 static volatile int power_suspending, power_resumed;
 
-/* runs in our main thread while it waits with *CB; only sets flags and returns at once (no I/O, no logging) */
+/* runs in our main thread while it waits with *CB; sets flags. Its only I/O, in games (the launcher logs its
+ * own): menu.log gets "power: suspending" when a sleep starts and "power: resumed" at resume complete, written
+ * at once (open + write + close, not while the menu has the game paused), so a PSP that dies in the sleep
+ * shows where. No file is kept open across a sleep: every write is open + write + close, assets are built in. */
 static volatile int power_flags;
 
 /* ---- developer mode across sleep: PSPLink's USB link does not survive a suspend ----
@@ -421,16 +429,24 @@ static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
 	power_flags = flags;
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
+		int first = !power_quiet;
 		power_suspending = 1;
 		power_quiet = 1;
 		pspurp_remote_pause(1);   /* host0: polling stops now, not on the next main-loop pass */
 		dev_usb_stop();
+		if (first && !in_launcher) {
+			char l[48] = "power: suspending, flags ";
+			scat_hex(l, (u32)flags);
+			logs(l);
+			log_flush_x(1);
+		}
 	}
 	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
 	if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
 		power_suspending = 0; power_resumed = 1;
 		dev_resume_t = tty_wake_t = now_ms() | 1;
 		tty_up_since = 0;
+		if (!in_launcher) { logs("power: resumed"); log_flush_x(1); }
 	}
 	return 0;
 }
