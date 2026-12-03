@@ -46,6 +46,8 @@ unsigned pj_ack_file(char *work, int worklen);
 int pj_trim(int maxbytes, char *work, int worklen);
 /* copies the journal to dst (e.g. "host0:/pspurp-journal") via dst.tmp + rename, in worklen pieces; 0 ok */
 int pj_copy_to(const char *dst, char *work, int worklen);
+/* the same, taking lock() / unlock() only around each read of the journal (never across the writes to dst) */
+int pj_copy_locked(const char *dst, char *buf, int buflen, void (*lock)(void), void (*unlock)(void));
 /* writes text to dst via dst.tmp + rename (host0: hello); 0 ok */
 int pj_put_file(const char *dst, const char *text, int len);
 /* the size the journal had after our last append / scan (changes = someone else wrote it) */

@@ -347,3 +347,35 @@ int pj_copy_to(const char *dst, char *work, int worklen) {
 	sceIoRemove(dst);
 	return sceIoRename(tmp, dst) < 0 ? -1 : 0;
 }
+
+/* the copy for the PC without holding the caller's lock across host0: (a stalled host0: write must never block
+ * a thread that appends): lock() / unlock() only around each Memory Stick read. The journal is append-only
+ * between acks, so a copy taken in pieces is a consistent prefix. */
+int pj_copy_locked(const char *dst, char *buf, int buflen, void (*lock)(void), void (*unlock)(void)) {
+	pj_paths();
+	char tmp[96];
+	tmp[0] = 0;
+	pj_cat(tmp, dst);
+	pj_cat(tmp, ".tmp");
+	SceUID out = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
+	if (out < 0) return out;
+	int off = 0, r = 0;
+	for (;;) {
+		if (lock) lock();
+		SceUID in = sceIoOpen(jpath, PSP_O_RDONLY, 0);
+		int n = 0;
+		if (in >= 0) {
+			sceIoLseek(in, off, PSP_SEEK_SET);
+			n = sceIoRead(in, buf, buflen);
+			sceIoClose(in);
+		}
+		if (unlock) unlock();
+		if (n <= 0) break;
+		if ((r = pj_write_all(out, buf, n)) < 0) break;
+		off += n;
+	}
+	sceIoClose(out);
+	if (r < 0) return r;
+	sceIoRemove(dst);
+	return sceIoRename(tmp, dst) < 0 ? -1 : 0;
+}

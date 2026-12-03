@@ -1638,6 +1638,8 @@ static void dev_psplink(void) {
 /* journal entries from the menu (controls / display edits) */
 static SceUID jr_sema = -1;
 static volatile unsigned jr_changes;
+static void jr_lock(void) { if (jr_sema >= 0) sceKernelWaitSema(jr_sema, 1, 0); }
+static void jr_unlock(void) { if (jr_sema >= 0) sceKernelSignalSema(jr_sema, 1); }
 static void jr_add(const char *type, const char *file) {
 	char fl[PJ_LINE_MAX];
 	fl[0] = 0;
@@ -1655,11 +1657,13 @@ static void jr_add(const char *type, const char *file) {
 	logs(l);
 }
 
-static char hello_launcher[24] = "-";
+static char hello_launcher[24] = "-", card_id[64] = "-";
 static unsigned card_free_mb, card_total_mb;
 static int hello_build(char *b) {
 	b[0] = 0;
-	scat(b, "pspurp-hello=1\nlauncher=");
+	scat(b, "pspurp-hello=1\ncard_id=");
+	scat(b, card_id);
+	scat(b, "\nlauncher=");
 	scat(b, hello_launcher);
 	scat(b, "\nmenu=" VERSION "\nlink=");
 	SceModule *m = sceKernelFindModuleByName("PSPURPLink");
@@ -1714,9 +1718,8 @@ static int link_thread(SceSize args, void *argp) {
 		}
 		if (ok && pushed != jr_changes) {
 			unsigned c = jr_changes;
-			if (jr_sema >= 0) sceKernelWaitSema(jr_sema, 1, 0);
-			int r = pj_copy_to("host0:/pspurp-journal", buf, sizeof buf);
-			if (jr_sema >= 0) sceKernelSignalSema(jr_sema, 1);
+			/* the lock only around the Memory Stick reads: a stalled host0: must never hold up jr_add */
+			int r = pj_copy_locked("host0:/pspurp-journal", buf, sizeof buf, jr_lock, jr_unlock);
 			if (r >= 0) pushed = c;
 		}
 	}
@@ -1747,6 +1750,17 @@ static void link_prepare(void) {
 	int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
 	if (fd >= 0) sceIoClose(fd);
 	t[n > 0 ? n : 0] = 0;
+	{   /* PSP/PSPURP/card-id.txt (written by the PC app): first word */
+		char cp[64], c[64];
+		scpy(cp, root);
+		scat(cp, "/PSP/PSPURP/card-id.txt");
+		SceUID cf = sceIoOpen(cp, PSP_O_RDONLY, 0);
+		int cn = cf >= 0 ? sceIoRead(cf, c, sizeof c - 1) : 0;
+		if (cf >= 0) sceIoClose(cf);
+		int k = 0;
+		while (k < cn && k < 63 && c[k] > ' ') { card_id[k] = c[k]; k++; }
+		if (k) card_id[k] = 0;
+	}
 	static const char K[] = "PSPURP Launcher ";
 	for (int i = 0; i + 16 < n; i++) {
 		int k = 0;
