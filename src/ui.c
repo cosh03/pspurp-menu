@@ -236,7 +236,7 @@ static void draw(uint16_t *d, const MenuView *v) {
 	fill(d, PX + 10, PY + 50, PW - 20, 1, C_BAR_BG);
 
 	int it[ITEM_COUNT], n = ui_items(v, it);
-	int rh = n >= 8 ? 16 : ROW_H;   /* 8 rows (AGS / LÖVE + Controls) still clear the footer */
+	int rh = n >= 9 ? 14 : n >= 8 ? 16 : ROW_H;   /* 8-9 rows (AGS + Text size + Controls) still clear the footer */
 	for (int i = 0; i < n; i++) {
 		int y = ROW_Y + i * rh, item = it[i], sel = item == v->sel;
 		if (sel) {

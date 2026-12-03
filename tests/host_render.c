@@ -107,7 +107,7 @@ int main(void) {
 		if (fmt == 0) strcpy(m.game, "A Very Long Adventure Game Title \x01 AGS");
 		if (fmt == 3) { strcpy(m.game, "The Cabin \x01 AGS"); m.charging = 0; m.ac = 0; m.batt_min = 200; }
 		m.has_screen = fmt == 1;
-		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_TEXT; m.has_text = 1; m.text_scale = 3; }
+		if (fmt == 1) { strcpy(m.screen_name, "Nearest"); m.sel = ITEM_TEXT; m.has_text = 1; m.text_scale = 3; m.has_controls = 1; }
 		ui_draw(ov, &m);
 		/* outside the panel stays the copied frame */
 		rgb_of(ov[260 * OV_STRIDE + 5], &r, &g, &bl);
