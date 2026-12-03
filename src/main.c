@@ -32,6 +32,7 @@
 #include <pspusb.h>
 #include "pspurp_remote.h"
 #include "pspurp_controls.h"
+#include "pspurp_journal.h"
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
 
@@ -63,6 +64,7 @@ static int ci_contains(const char *h, const char *n) {
 	return 0;
 }
 static char *scat_int(char *d, int v) { d += slen(d); d += fmt_int(d, v); return d; }
+static char *scat_u(char *d, unsigned v) { char t[12]; int n = 0; d += slen(d); do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); while (n) *d++ = t[--n]; *d = 0; return d; }
 static char *scat_hex(char *d, unsigned v) {
 	d += slen(d);
 	for (int i = 7; i >= 0; i--) *d++ = "0123456789ABCDEF"[(v >> (i * 4)) & 15];
@@ -90,8 +92,9 @@ static volatile int power_quiet;
  * for 1.5 s in a row, and not until 3 s after a wake. Writing to it while the link was coming back up after a
  * resume powered the PSP off (the same as host0: during the link bring-up at boot). */
 static volatile unsigned tty_up_since, tty_wake_t;
+static int tty_dev;   /* developer mode: the console copy (the everyday link has no console) */
 static int tty_ok(void) {
-	if (power_quiet) return 0;
+	if (power_quiet || !tty_dev) return 0;
 	unsigned t = now_ms();
 	if (tty_wake_t && t - tty_wake_t < 3000) { tty_up_since = 0; return 0; }
 	if (!(sceUsbGetState() & 0x002)) { tty_up_since = 0; return 0; }
@@ -448,6 +451,35 @@ static int (*power_set_sw_mode)(u32 mode);
 static int devpower;            /* marked: the switch powers off */
 static volatile int devpower_off;
 static char devpower_path[64];
+/* when this power cycle began (UTC unix): the RTC minus the system timer (which starts at power-on and stops in
+ * a sleep; with the mark set no sleep happens, so it stays put for the whole power cycle) */
+static unsigned power_epoch(void) {
+	unsigned now = pj_unix_now(), up = (unsigned)pj_div(sceKernelGetSystemTimeWide(), 1000000);
+	return now > up ? now - up : 0;
+}
+/* a mark from an earlier power cycle (powered off some other way than our standby): not ours to obey */
+static int devpower_stale(void) {
+	char t[200];
+	SceUID fd = sceIoOpen(devpower_path, PSP_O_RDONLY, 0);
+	int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
+	if (fd >= 0) sceIoClose(fd);
+	t[n > 0 ? n : 0] = 0;
+	unsigned boot = 0, cur = power_epoch();
+	for (int i = 0; i + 5 < n; i++)
+		if ((i == 0 || t[i - 1] == '\n') && t[i] == 'b' && t[i + 1] == 'o' && t[i + 2] == 'o' && t[i + 3] == 't' && t[i + 4] == '=') {
+			for (int k = i + 5; t[k] >= '0' && t[k] <= '9'; k++) boot = boot * 10 + (unsigned)(t[k] - '0');
+			break;
+		}
+	if (!boot || !cur) return 0;   /* an old mark without the time: obeyed as before */
+	int d = (int)(cur - boot);
+	if (d < 0) d = -d;
+	char l[96] = "devpower: mark from power-on ";
+	scat_u(l, boot);
+	scat(l, ", this one ");
+	scat_u(l, cur);
+	logs(l);
+	return d > 120;
+}
 static void devpower_check(void) {
 	if (devpower || !linked((void *)scePowerRequestStandby) || !linked((void *)sctrlHENFindFunction)) return;
 	if (!power_set_sw_mode) power_set_sw_mode = (void *)sctrlHENFindFunction("scePower_Service", "scePower_driver", 0x73785D34);
@@ -455,10 +487,18 @@ static void devpower_check(void) {
 	int link = linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPLINK") != 0;
 	if (!devpower_path[0]) { scpy(devpower_path, root); scat(devpower_path, "/PSP/PSPURP/devpower.txt"); }
 	if (!link && !exists(devpower_path)) return;
+	/* only the old PSPLink sets the mark (pspurp-link sleeps fine); a mark left by an earlier power cycle goes */
+	if (!link && !vsh_mode && !paused && !power_quiet && devpower_stale()) {
+		sceIoRemove(devpower_path);
+		logs("devpower: mark from an earlier power cycle removed: sleep works again");
+		return;
+	}
 	if (link && !vsh_mode && !paused && !power_quiet && !exists(devpower_path)) {
 		SceUID fd = sceIoOpen(devpower_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 		if (fd >= 0) {
-			const char *t = "PSPLink ran in this power cycle: the power switch turns the PSP off (removed at that power-off).\n";
+			char t[200] = "PSPLink ran in this power cycle: the power switch turns the PSP off (removed at that power-off).\nboot=";
+			scat_u(t, power_epoch());
+			scat(t, "\n");
 			sceIoWrite(fd, t, slen(t));
 			sceIoClose(fd);
 		}
@@ -672,6 +712,7 @@ static int read_text_scale(void) {
 	return 0;
 }
 
+static void jr_add(const char *type, const char *file);
 /* after the game runs again: write display.cfg and signal the players (they reload it with controls.cfg) */
 static void save_text_scale(void) {
 	if (text_pending < 0) return;
@@ -685,6 +726,7 @@ static void save_text_scale(void) {
 	scat(t, ui_text_scales[idx % UI_TEXT_SCALES]);
 	scat(t, "\n");
 	int r = pspurp_controls_write_file(p, t, slen(t));
+	if (r >= 0) jr_add("display", p);
 	scpy(line, "text: wrote text_scale=");
 	scat(line, ui_text_scales[idx % UI_TEXT_SCALES]);
 	scat(line, r < 0 ? " FAILED" : " signalled ");
@@ -959,6 +1001,7 @@ static void save_controls(void) {
 		ctl_dir_path(p, "presets.cfg");
 		int r = pspurp_controls_write_file(p, ce->presets, ce->presets_len);
 		log_write("wrote ", p, r, ce->presets_len);
+		if (r >= 0) jr_add("presets", p);
 	}
 	if (ce->edits) {
 		int n = pspurp_controls_format(&ctl, 0, ce->out, CE_OUT_MAX);
@@ -967,6 +1010,7 @@ static void save_controls(void) {
 		int r = n < 0 ? -1 : pspurp_controls_write_file(p, ce->out, n);
 		log_write("wrote ", p, r, n);
 		any = r >= 0;
+		if (r >= 0) jr_add("controls", p);
 		if (pctl_strieq(ce->engine, "retro") && ce->n_rmp) {
 			n = ce_rmp_text(&ctl, ce->out, CE_OUT_MAX);
 			for (int i = 0; i < ce->n_rmp; i++) {
@@ -975,6 +1019,7 @@ static void save_controls(void) {
 				scat(p, ce->rmp[i]);
 				r = pspurp_controls_write_file(p, ce->out, n);
 				log_write("wrote ", p, r, n);
+				if (r >= 0) jr_add("controls", p);
 			}
 		}
 	}
@@ -1510,47 +1555,64 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
 
 /* ---- main thread ----------------------------------------------------------------------------------- */
 
-/* ---- developer "PC control" mode -------------------------------------------------------------------- */
-/* With <root>/PSP/GAME/PSPURP/dev.txt the plugin loads PSPLink into every game the launcher started (the
- * launcher loads its own), so pspsh / host0: / the remote input work in the players too. argv[0] = PSPLink's
- * EBOOT: PSPLink finds its folder and `reset` restarts plain PSPLink; argv[2] "pspurp": sceKernelExitGame is not
- * hooked (our fork), so quitting a game still goes to the XMB. */
+/* ---- the PC link in games ------------------------------------------------------------------------------
+ * Developer mode (<root>/PSP/GAME/PSPURP/dev.txt): pspurp-link with its developer extras ("dev"), or the old
+ * PSPLink when dev.txt says link=psplink; remote input as before. Otherwise the everyday link: the launcher
+ * leaves <root>/PSP/PSPURP/link.txt when it had pspurp-link up with the cable in at the launch, and the plugin
+ * loads pspurp-link in "user" mode (host0: + its own power callback) into the game. Either way argv[0] = the
+ * link's EBOOT (its folder: link.ini / psplink.ini), argv[2] "pspurp" (no sceKernelExitGame hook: quitting a
+ * game still goes to the XMB). The launcher loads its own.
+ * While a pspurp-link runs here, the "PspurpMenuLink" thread keeps host0:/pspurp-hello (running=game) and
+ * host0:/pspurp-journal current, the way the launcher does on the home screen. */
 static void owner_log(const char *what) { char l[48] = "owner: "; scat(l, what); logs(l); }
+static int link_here;        /* pspurp-link loaded / found in this game */
+static int link_user;        /* ... in user mode */
+static char game_id[48];
 
 static void dev_psplink(void) {
-	char p[80], prx[80], args[96];
+	char p[80], mk[48], prx[80], args[100];
 	scpy(p, root);
 	scat(p, "/PSP/GAME/PSPURP/dev.txt");
-	if (!exists(p)) return;
-	dev_mode = 1;
-	pspurp_remote_set_log(owner_log);   /* owner start/stop in menu.log (the status file is the game's) */
-	dev_link_owner = 1;
-	{   /* dev.txt "link=pspurp-link": our minimal link instead of PSPLink (pspurp-link repo) */
+	scpy(mk, root);
+	scat(mk, "/PSP/PSPURP/link.txt");
+	int dev = exists(p), user = !dev && exists(mk);
+	if (!dev && !user) return;
+	dev_ours = 1;
+	if (dev) {
+		dev_mode = 1;
+		tty_dev = 1;
+		pspurp_remote_set_log(owner_log);   /* owner start/stop in menu.log (the status file is the game's) */
 		char t[256];
 		SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 		int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
 		if (fd >= 0) sceIoClose(fd);
 		t[n > 0 ? n : 0] = 0;
-		dev_ours = ci_contains(t, "link=pspurp-link");
+		dev_ours = !ci_contains(t, "link=psplink");   /* pspurp-link unless the old PSPLink is asked for */
 	}
+	dev_link_owner = dev;
 	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/") || ci_contains(boot_file, "/PSPURPLINK/")) {
-		dev_link_owner = 0;   /* the launcher / PSPLink own the link and its sleep handling */
-		pspurp_remote_start(1);
+		dev_link_owner = 0;   /* the launcher / the link's own EBOOT own the link and its sleep handling */
+		if (dev) pspurp_remote_start(1);
 		return;
 	}
 	if (!linked((void *)sceKernelFindModuleByName) || !linked((void *)sceKernelLoadModule) ||
-	    !linked((void *)sceKernelStartModule)) { logs("dev: module imports not linked, no PSPLink"); return; }
-	if (sceKernelFindModuleByName(dev_ours ? "PSPURPLink" : "PSPLINK")) { logs(dev_ours ? "dev: pspurp-link already loaded" : "dev: PSPLink already loaded"); pspurp_remote_start(1); return; }
+	    !linked((void *)sceKernelStartModule)) { logs("link: module imports not linked, no link"); return; }
+	if (sceKernelFindModuleByName(dev_ours ? "PSPURPLink" : "PSPLINK")) {
+		logs(dev_ours ? "link: pspurp-link already loaded" : "link: PSPLink already loaded");
+		link_here = dev_ours;
+		if (dev) pspurp_remote_start(1);
+		return;
+	}
 	scpy(prx, root);
 	scat(prx, dev_ours ? "/PSP/GAME/PSPURPLINK/pspurp_link.prx" : "/PSP/GAME/PSPLINK/psplink.prx");
-	int n = 0;
 	scpy(args, root);
 	scat(args, dev_ours ? "/PSP/GAME/PSPURPLINK/EBOOT.PBP" : "/PSP/GAME/PSPLINK/EBOOT.PBP");
-	n = slen(args) + 1;
+	int n = slen(args) + 1;
 	scpy(args + n, "host0:/");
 	n += slen("host0:/") + 1;
 	scpy(args + n, "pspurp");   /* our PSPLink fork: no sceKernelExitGame hook, HOME > quit still goes to the XMB */
 	n += slen("pspurp") + 1;
+	if (dev_ours) { scpy(args + n, dev ? "dev" : "user"); n += slen(args + n) + 1; }
 	char line[160];
 	SceUID id = sceKernelLoadModule(prx, 0, NULL);
 	int r = id;
@@ -1558,12 +1620,140 @@ static void dev_psplink(void) {
 		int st = 0;
 		r = sceKernelStartModule(id, n, args, &st, NULL);
 	}
-	scpy(line, dev_ours ? "dev: pspurp-link (own power callback, no devpower fallback) " : "dev: PSPLink ");
+	scpy(line, !dev_ours ? "dev: PSPLink " : dev ? "link: pspurp-link (dev, own power callback) " : "link: pspurp-link (user, own power callback) ");
 	scat(line, prx);
 	scat(line, r < 0 ? " failed " : " loaded ");
 	scat_hex(line, (u32)r);
 	logs(line);
-	pspurp_remote_start(1);
+	link_here = dev_ours && r >= 0;
+	link_user = link_here && !dev;
+	if (dev) pspurp_remote_start(1);
+}
+
+/* journal entries from the menu (controls / display edits) */
+static SceUID jr_sema = -1;
+static volatile unsigned jr_changes;
+static void jr_add(const char *type, const char *file) {
+	char fl[PJ_LINE_MAX];
+	fl[0] = 0;
+	if (game_id[0]) pj_kv(fl, sizeof fl, "game", game_id);
+	pj_kv(fl, sizeof fl, "file", file);
+	pj_kv(fl, sizeof fl, "by", "menu");
+	if (jr_sema >= 0) sceKernelWaitSema(jr_sema, 1, 0);
+	int r = pj_append(type, fl);
+	if (jr_sema >= 0) sceKernelSignalSema(jr_sema, 1);
+	if (r > 0) jr_changes++;
+	char l[64] = "journal: ";
+	scat_int(l, r);
+	scat(l, " ");
+	scat(l, type);
+	logs(l);
+}
+
+static char hello_launcher[24] = "-";
+static unsigned card_free_mb, card_total_mb;
+static int hello_build(char *b) {
+	b[0] = 0;
+	scat(b, "pspurp-hello=1\nlauncher=");
+	scat(b, hello_launcher);
+	scat(b, "\nmenu=" VERSION "\nlink=");
+	SceModule *m = sceKernelFindModuleByName("PSPURPLink");
+	if (m) { scat_u(b, m->version[1]); scat(b, "."); scat_u(b, m->version[0]); } else scat(b, "-");
+	scat(b, link_user ? "\nlink_mode=user" : "\nlink_mode=dev");
+	scat(b, "\nrunning=game\ngame=");
+	scat(b, game_id[0] ? game_id : "-");
+	scat(b, "\ncard_free_mb=");
+	scat_u(b, card_free_mb);
+	scat(b, "\ncard_total_mb=");
+	scat_u(b, card_total_mb);
+	int bat = linked((void *)scePowerGetBatteryLifePercent) ? scePowerGetBatteryLifePercent() : -1;
+	scat(b, "\nbattery=");
+	if (bat < 0) scat(b, "-1"); else scat_u(b, (unsigned)bat);
+	scat(b, "\ncharging=");
+	scat(b, linked((void *)scePowerIsBatteryCharging) && scePowerIsBatteryCharging() == 1 ? "1" : "0");
+	scat(b, "\nac=");
+	scat(b, linked((void *)scePowerIsPowerOnline) && scePowerIsPowerOnline() == 1 ? "1" : "0");
+	if (jr_sema >= 0) sceKernelWaitSema(jr_sema, 1, 0);
+	unsigned head = pj_head(), base = pj_base(), id = pj_id();
+	if (jr_sema >= 0) sceKernelSignalSema(jr_sema, 1);
+	scat(b, "\njournal_id=");
+	scat_u(b, id);
+	scat(b, "\njournal_head=");
+	scat_u(b, head);
+	scat(b, "\njournal_base=");
+	scat_u(b, base);
+	scat(b, "\npsp_time=");
+	scat_u(b, pj_unix_now());
+	scat(b, dev_mode ? "\ndev=1\n" : "\ndev=0\n");
+	return slen(b);
+}
+static int link_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	static char buf[1024];
+	unsigned up = 0, hello_t = 0, pushed = 0xFFFFFFFF;
+	int ok = 0;
+	for (;;) {
+		sceKernelDelayThread(500000);
+		unsigned t = now_ms();
+		/* host0: only on a settled link: up 1.5 s, not within 3 s of a wake, nothing while the game is paused
+		 * (a suspended game thread may hold the Memory Stick) or the system is suspending */
+		if (paused || power_quiet || (tty_wake_t && t - tty_wake_t < 3000) || !(sceUsbGetState() & 0x002)) { up = 0; continue; }
+		if (!up) up = t | 1;
+		if (t - up < 1500) continue;
+		if (!ok || t - hello_t >= 10000 || pushed != jr_changes) {
+			int n = hello_build(buf);
+			int r = pj_put_file("host0:/pspurp-hello", buf, n);
+			if (r >= 0 && !ok) { pushed = jr_changes - 1; logs("link: PC app answers (hello written)"); }
+			ok = r >= 0;
+			hello_t = t;
+		}
+		if (ok && pushed != jr_changes) {
+			unsigned c = jr_changes;
+			if (jr_sema >= 0) sceKernelWaitSema(jr_sema, 1, 0);
+			int r = pj_copy_to("host0:/pspurp-journal", buf, sizeof buf);
+			if (jr_sema >= 0) sceKernelSignalSema(jr_sema, 1);
+			if (r >= 0) pushed = c;
+		}
+	}
+	return 0;
+}
+/* before the game is paused: game id, card space, the launcher's version (device.json) */
+static void link_prepare(void) {
+	jr_sema = sceKernelCreateSema("PspurpMenuJr", 0, 1, 1, NULL);
+	pj_set_root(root);
+	const char *g = game_dir;
+	for (const char *q = game_dir; *q; q++) if (*q == '/') g = q + 1;
+	if (game_dir[0]) scpy(game_id, g);
+	if (!link_here || in_launcher) return;
+	struct { u32 max_clusters, free_clusters, max_sectors, sector_size, sector_count; } di;
+	mzero(&di, sizeof di);
+	void *pdi = &di;
+	char dev[8];
+	scpy(dev, root);
+	if (sceIoDevctl(dev, 0x02425818, &pdi, sizeof pdi, 0, 0) >= 0) {
+		unsigned ckb = di.sector_size * di.sector_count / 1024;
+		card_free_mb = di.free_clusters * ckb / 1024;
+		card_total_mb = di.max_clusters * ckb / 1024;
+	}
+	char p[80], t[512];
+	scpy(p, root);
+	scat(p, "/PSP/GAME/PSPURP/device.json");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
+	if (fd >= 0) sceIoClose(fd);
+	t[n > 0 ? n : 0] = 0;
+	static const char K[] = "PSPURP Launcher ";
+	for (int i = 0; i + 16 < n; i++) {
+		int k = 0;
+		while (k < 16 && t[i + k] == K[k]) k++;
+		if (k < 16) continue;
+		int j = 0;
+		while (j < 23 && t[i + 16 + j] && t[i + 16 + j] != '"') { hello_launcher[j] = t[i + 16 + j]; j++; }
+		hello_launcher[j] = 0;
+		break;
+	}
+	SceUID th = sceKernelCreateThread("PspurpMenuLink", link_thread, 0x30, 0x1800, 0, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 }
 
 static int main_thread(SceSize args, void *argp) {
@@ -1572,6 +1762,7 @@ static int main_thread(SceSize args, void *argp) {
 	find_paths();
 	dev_psplink();
 	find_game_dir();
+	link_prepare();
 	model_range();
 	cfg_load();
 	power_cb_register();
@@ -1586,6 +1777,8 @@ static int main_thread(SceSize args, void *argp) {
 	scat(line, root);
 	scat(line, has_launcher ? " launcher yes" : " launcher no");
 	scat(line, is_ags ? " ags yes" : "");
+	scat(line, " epoch ");
+	scat_u(line, power_epoch());
 	scat(line, " brightness ");
 	scat_int(line, get_bright());
 	scat(line, " saved ");
