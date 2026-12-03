@@ -410,6 +410,8 @@ static volatile int power_flags;
 #define HOSTFS_DRIVER "USBHostFSDriver"
 #define HOSTFS_PID 0x1C9
 static int dev_mode;
+static int dev_ours;         /* dev.txt link=pspurp-link: our link stops / restarts its own USB around sleep, and
+                              * the PSPLink devpower fallback below stays off (it keys on the PSPLINK module only) */
 static int dev_link_owner;   /* 1 in games; 0 in the launcher (it stops / restarts the link itself) */
 static volatile int dev_usb_down, dev_usb_codes[3];
 static unsigned dev_resume_t;
@@ -1523,19 +1525,27 @@ static void dev_psplink(void) {
 	dev_mode = 1;
 	pspurp_remote_set_log(owner_log);   /* owner start/stop in menu.log (the status file is the game's) */
 	dev_link_owner = 1;
-	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/")) {
+	{   /* dev.txt "link=pspurp-link": our minimal link instead of PSPLink (pspurp-link repo) */
+		char t[256];
+		SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+		int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
+		if (fd >= 0) sceIoClose(fd);
+		t[n > 0 ? n : 0] = 0;
+		dev_ours = ci_contains(t, "link=pspurp-link");
+	}
+	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/") || ci_contains(boot_file, "/PSPURPLINK/")) {
 		dev_link_owner = 0;   /* the launcher / PSPLink own the link and its sleep handling */
 		pspurp_remote_start(1);
 		return;
 	}
 	if (!linked((void *)sceKernelFindModuleByName) || !linked((void *)sceKernelLoadModule) ||
 	    !linked((void *)sceKernelStartModule)) { logs("dev: module imports not linked, no PSPLink"); return; }
-	if (sceKernelFindModuleByName("PSPLINK")) { logs("dev: PSPLink already loaded"); pspurp_remote_start(1); return; }
+	if (sceKernelFindModuleByName(dev_ours ? "PSPURPLink" : "PSPLINK")) { logs(dev_ours ? "dev: pspurp-link already loaded" : "dev: PSPLink already loaded"); pspurp_remote_start(1); return; }
 	scpy(prx, root);
-	scat(prx, "/PSP/GAME/PSPLINK/psplink.prx");
+	scat(prx, dev_ours ? "/PSP/GAME/PSPURPLINK/pspurp_link.prx" : "/PSP/GAME/PSPLINK/psplink.prx");
 	int n = 0;
 	scpy(args, root);
-	scat(args, "/PSP/GAME/PSPLINK/EBOOT.PBP");
+	scat(args, dev_ours ? "/PSP/GAME/PSPURPLINK/EBOOT.PBP" : "/PSP/GAME/PSPLINK/EBOOT.PBP");
 	n = slen(args) + 1;
 	scpy(args + n, "host0:/");
 	n += slen("host0:/") + 1;
@@ -1548,7 +1558,7 @@ static void dev_psplink(void) {
 		int st = 0;
 		r = sceKernelStartModule(id, n, args, &st, NULL);
 	}
-	scpy(line, "dev: PSPLink ");
+	scpy(line, dev_ours ? "dev: pspurp-link (own power callback, no devpower fallback) " : "dev: PSPLink ");
 	scat(line, prx);
 	scat(line, r < 0 ? " failed " : " loaded ");
 	scat_hex(line, (u32)r);
