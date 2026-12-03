@@ -434,9 +434,51 @@ static void dev_usb_restart(void) {
 	logs(line);
 }
 
+/* ---- PSPLink in this power cycle: the power switch turns the PSP off instead of sleeping ----
+ * Once PSPLink (developer mode) has run, every later sleep in the same power cycle never woke, whatever runs
+ * then (reboots, the XMB and quitting do not clear it, only a power-off does; root cause not found: not the
+ * USB drivers, the boot file name, the memory layout, PSPLink's hardware debugger). From the first sight of
+ * PSPLink, <root>/PSP/PSPURP/devpower.txt marks the power cycle; while it is marked the switch only notifies
+ * (scePowerSetPowerSwMode 1) and we ask for a standby (a clean power-off) instead. The mark goes just before
+ * that standby, so the next power-on starts unmarked. */
+/* scePowerSetPowerSwMode is not in the SDK's stubs: found in scePower_Service by its 6.60 driver NID */
+static int (*power_set_sw_mode)(u32 mode);
+static int devpower;            /* marked: the switch powers off */
+static volatile int devpower_off;
+static char devpower_path[64];
+static void devpower_check(void) {
+	if (devpower || !linked((void *)scePowerRequestStandby) || !linked((void *)sctrlHENFindFunction)) return;
+	if (!power_set_sw_mode) power_set_sw_mode = (void *)sctrlHENFindFunction("scePower_Service", "scePower_driver", 0x73785D34);
+	if (!power_set_sw_mode) return;
+	int link = linked((void *)sceKernelFindModuleByName) && sceKernelFindModuleByName("PSPLINK") != 0;
+	if (!devpower_path[0]) { scpy(devpower_path, root); scat(devpower_path, "/PSP/PSPURP/devpower.txt"); }
+	if (!link && !exists(devpower_path)) return;
+	if (link && !vsh_mode && !paused && !power_quiet && !exists(devpower_path)) {
+		SceUID fd = sceIoOpen(devpower_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+		if (fd >= 0) {
+			const char *t = "PSPLink ran in this power cycle: the power switch turns the PSP off (removed at that power-off).\n";
+			sceIoWrite(fd, t, slen(t));
+			sceIoClose(fd);
+		}
+	}
+	devpower = 1;
+	power_set_sw_mode(1);   /* callbacks only: no suspend from the switch */
+	logs(link ? "devpower: PSPLink loaded: the power switch turns the PSP off" : "devpower: PSPLink ran earlier in this power cycle: the power switch turns the PSP off");
+}
+
 static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
 	power_flags = flags;
+	if (devpower && (flags & (PSP_POWER_CB_POWER_SWITCH | 0x40000000)) && !devpower_off) {
+		devpower_off = 1;
+		if (!vsh_mode) {
+			sceIoRemove(devpower_path);
+			logs("devpower: power switch -> standby (power off) instead of sleep");
+			log_flush_x(1);
+		}
+		scePowerRequestStandby();
+		return 0;
+	}
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
 		int first = !power_quiet;
 		power_suspending = 1;
@@ -1523,6 +1565,7 @@ static int main_thread(SceSize args, void *argp) {
 	model_range();
 	cfg_load();
 	power_cb_register();
+	devpower_check();
 
 	char line[200] = "PSPURP menu " VERSION " model ";
 	scat_int(line, model);
@@ -1615,6 +1658,10 @@ static int main_thread(SceSize args, void *argp) {
 				scat_hex(fl, (u32)last_flags);
 				logs(fl);   /* buffered; written after resume */
 			}
+		}
+		{   /* PSPLink loaded later (developer mode turned on in the launcher): check once a second */
+			static unsigned t_dp;
+			if (!devpower && now_ms() - t_dp >= 1000) { t_dp = now_ms(); devpower_check(); }
 		}
 		if (power_resumed) {
 			power_resumed = 0;
@@ -1721,6 +1768,14 @@ static int main_thread(SceSize args, void *argp) {
 				/* clean state first: menu closed, frame restored, game threads running, input unmasked (all
 				 * done by finish(1) above); give the game half a second to run, then ask for sleep */
 				sceKernelDelayThreadCB(500000);
+				if (devpower) {   /* PSPLink ran in this power cycle: a sleep would never wake */
+					sceIoRemove(devpower_path);
+					logs("devpower: Sleep item -> standby (power off) instead of sleep");
+					log_flush();
+					devpower_off = 1;
+					scePowerRequestStandby();
+					for (;;) sceKernelDelayThreadCB(100000);
+				}
 				logs("sleep: requesting suspend");
 				log_flush();
 				/* from here until resume: no file I/O, no tty writes; our thread just waits (CB) */
