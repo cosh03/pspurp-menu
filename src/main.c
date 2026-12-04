@@ -108,6 +108,13 @@ static int loglen, log_started;
 void Kprintf(const char *fmt, ...);
 
 static int vsh_mode;   /* loaded in the XMB: brightness only, no I/O except reading menu.cfg */
+/* menu.log is appended from the main thread, the watchdog, the link thread and the power callback: one at a time.
+ * The PSP's FAT driver is not safe for two handles on one file (HW 2026-12-04: concurrent appends lost lines and
+ * leaked clusters; with a rename between them it cross-linked a directory and freed another file's cluster).
+ * Created in module_start before any thread; a writer that can't get it within 200 ms drops its line / flush. */
+static SceUID log_sema = -1;
+static int log_lock(void) { if (log_sema < 0) return 1; SceUInt to = 200000; return sceKernelWaitSema(log_sema, 1, &to) >= 0; }
+static void log_unlock(void) { if (log_sema >= 0) sceKernelSignalSema(log_sema, 1); }
 
 static void logs(const char *msg) {
 	if (vsh_mode) return;
@@ -125,9 +132,12 @@ static void logs(const char *msg) {
 		sceIoWrite(1, o, slen(o));   /* PSPLink: shown in the shell / run-ags.sh log */
 	}
 	int n = slen(s);
-	if (loglen + n + 1 >= (int)sizeof logbuf) return;
-	for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
-	logbuf[loglen++] = '\n';
+	if (!log_lock()) return;
+	if (loglen + n + 1 < (int)sizeof logbuf) {
+		for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
+		logbuf[loglen++] = '\n';
+	}
+	log_unlock();
 }
 
 static int in_launcher;   /* loaded in the PSPURP launcher: it logs the sleep itself */
@@ -135,6 +145,7 @@ static int in_launcher;   /* loaded in the PSPURP launcher: it logs the sleep it
 /* force: from the power callback, during the quiet time (one open + write + close, the lines so far) */
 static void log_flush_x(int force) {
 	if (vsh_mode || paused || (power_quiet && !force) || !loglen) return;
+	if (!log_lock()) return;
 	if (!log_started) {   /* keep the previous run (the in-game log survives the launcher's boot after a return / freeze) */
 		char prev[72];
 		scpy(prev, log_path);
@@ -151,6 +162,7 @@ static void log_flush_x(int force) {
 		log_started = 1;
 	}
 	loglen = 0;
+	log_unlock();
 }
 static void log_flush(void) { log_flush_x(0); }
 
@@ -2072,6 +2084,7 @@ int module_start(SceSize args, void *argp) {
 		return 0;
 	}
 	if (kc != PSP_INIT_KEYCONFIG_GAME) return 0;   /* POPS, updater, apps: nothing */
+	log_sema = sceKernelCreateSema("PspurpMenuLog", 0, 1, 1, NULL);
 	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	SceUID wd = sceKernelCreateThread("PspurpMenuWd", watchdog_thread, 0x0F, 0x1000, 0, NULL);
