@@ -135,6 +135,14 @@ static int in_launcher;   /* loaded in the PSPURP launcher: it logs the sleep it
 /* force: from the power callback, during the quiet time (one open + write + close, the lines so far) */
 static void log_flush_x(int force) {
 	if (vsh_mode || paused || (power_quiet && !force) || !loglen) return;
+	if (!log_started) {   /* keep the previous run (the in-game log survives the launcher's boot after a return / freeze) */
+		char prev[72];
+		scpy(prev, log_path);
+		prev[slen(prev) - 4] = 0;
+		scat(prev, ".prev.log");
+		sceIoRemove(prev);
+		sceIoRename(log_path, prev);
+	}
 	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
 	SceUID fd = sceIoOpen(log_path, fl, 0777);
 	if (fd >= 0) {
