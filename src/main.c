@@ -1360,6 +1360,36 @@ static int watchdog_thread(SceSize args, void *argp) {
 	return 0;
 }
 
+/* players with their own clean way back to the launcher on L + R + Start (saves written, audio and the Media Engine
+ * decoders stopped, then their LoadExec of the launcher). EasyRPG and RetroArch have no such combo. */
+static int clean_quit_player(void) {
+	static const char *names[] = { "PSPURPRenPy", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "TIC80", "PSPURP AGS" };
+	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+		if (module_loaded(names[i])) return 1;
+	return 0;
+}
+
+#define QUIT_WAIT_MS 4000   /* AGS needs the combo held 1 s (at 4-10 fps); Ren'Py's leave waits up to ~1.5 s */
+
+static void back_to_pspurp(void);
+/* "Back to PSPURP" with the game running again (finish(1) resumed it): a LoadExec from here while the game's
+ * threads are mid-call (the Ren'Py player's sceMp3 / sceMpeg decoder threads) froze the PSP (HW 2026-12-04). Our
+ * players are asked to quit themselves first (L + R + Start held through the button intercept, as for the AGS
+ * screen chord); the forced LoadExec only runs if the game is still here after QUIT_WAIT_MS. */
+static void quit_game_then_back(void) {
+	cfg_save();
+	if (!has_launcher || !exists(launcher) || !clean_quit_player()) { back_to_pspurp(); return; }
+	const u32 combo = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
+	logs("back: asking the game to quit (L+R+Start)");
+	log_flush();
+	sceCtrlSetButtonIntercept(combo, SCE_CTRL_MASK_APPLY_BUTTONS);
+	unsigned t0 = now_ms();
+	while ((int)(now_ms() - t0) < QUIT_WAIT_MS) sceKernelDelayThreadCB(50000);
+	sceCtrlSetButtonIntercept(combo, SCE_CTRL_MASK_NO_MASK);
+	logs("back: game still running after the quit wait -> LoadExec");
+	back_to_pspurp();
+}
+
 static void back_to_pspurp(void) {
 	cfg_save();
 	if (has_launcher && exists(launcher)) {
@@ -1951,7 +1981,7 @@ static int main_thread(SceSize args, void *argp) {
 #endif
 			if (act == ACT_RESUME && (b = pad_now()) & PSP_CTRL_HOME) { ignore_home = 1; logs("home: still held after close"); }
 			if (act == ACT_SCREEN) inject_screen_chord(SCE_CTRL_MASK_NO_MASK);
-			else if (act == ACT_BACK) back_to_pspurp();
+			else if (act == ACT_BACK) quit_game_then_back();
 			else if (act == ACT_SLEEP) {
 				cfg_save();
 				/* clean state first: menu closed, frame restored, game threads running, input unmasked (all
