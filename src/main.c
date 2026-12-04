@@ -96,10 +96,10 @@ static int tty_dev;   /* developer mode: the console copy (the everyday link has
 static int tty_ok(void) {
 	if (power_quiet || !tty_dev) return 0;
 	unsigned t = now_ms();
-	if (tty_wake_t && t - tty_wake_t < 3000) { tty_up_since = 0; return 0; }
+	if (tty_wake_t && (int)(t - tty_wake_t) < 3000) { tty_up_since = 0; return 0; }
 	if (!(sceUsbGetState() & 0x002)) { tty_up_since = 0; return 0; }
 	if (!tty_up_since) tty_up_since = t | 1;
-	return t - tty_up_since >= 1500;
+	return (int)(t - tty_up_since) >= 1500;   /* signed: tty_up_since = t | 1 */
 }
 static unsigned t_quiet_end;
 static char logbuf[1536];
@@ -1675,10 +1675,10 @@ static int link_thread(SceSize args, void *argp) {
 		unsigned t = now_ms();
 		/* host0: only on a settled link: up 1.5 s, not within 3 s of a wake, nothing while the game is paused
 		 * (a suspended game thread may hold the Memory Stick) or the system is suspending */
-		if (paused || power_quiet || (tty_wake_t && t - tty_wake_t < 3000) || !(sceUsbGetState() & 0x002)) { up = 0; continue; }
+		if (paused || power_quiet || (tty_wake_t && (int)(t - tty_wake_t) < 3000) || !(sceUsbGetState() & 0x002)) { up = 0; continue; }
 		if (!up) up = t | 1;
-		if (t - up < 1500) continue;
-		if (!ok || t - hello_t >= 10000 || pushed != jr_changes) {
+		if ((int)(t - up) < 1500) continue;
+		if (!ok || (int)(t - hello_t) >= 10000 || pushed != jr_changes) {
 			int n = hello_build(buf);
 			int r = pj_put_file("host0:/pspurp-hello", buf, n);
 			if (r >= 0 && !ok) { pushed = jr_changes - 1; logs("link: PC app answers (hello written)"); }
@@ -1826,7 +1826,7 @@ static int main_thread(SceSize args, void *argp) {
 		if (power_quiet && t_quiet_end && now_ms() >= t_quiet_end) { power_quiet = 0; t_quiet_end = 0; }
 		/* developer mode: PSPLink's USB back 1 s after the wake (if the suspend callback came too late to
 		 * stop it, the stale link is stopped here first) */
-		if (dev_mode && dev_resume_t && now_ms() - dev_resume_t >= 1200) {
+		if (dev_mode && dev_resume_t && (int)(now_ms() - dev_resume_t) >= 1200) {
 			dev_resume_t = 0;
 			if (dev_link_owner) {
 				if (!dev_usb_down) dev_usb_stop();
@@ -1834,7 +1834,7 @@ static int main_thread(SceSize args, void *argp) {
 			}
 		}
 		/* remote input (host0:) not until 3 s after a wake; it then still wants the link up 1.5 s */
-		pspurp_remote_pause(power_quiet || dev_usb_down || (tty_wake_t && now_ms() - tty_wake_t < 3000));
+		pspurp_remote_pause(power_quiet || dev_usb_down || (tty_wake_t && (int)(now_ms() - tty_wake_t) < 3000));
 		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
 			power_quiet = 0;
 			logs("power: quiet timed out (no suspend happened)");
