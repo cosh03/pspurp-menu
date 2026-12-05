@@ -4,4 +4,11 @@ PSP_EXPORT_FUNC(module_start)
 PSP_EXPORT_FUNC(module_stop)
 PSP_EXPORT_VAR(module_info)
 PSP_EXPORT_END
+
+PSP_EXPORT_START(PspurpCard, 0, 0x4001)
+PSP_EXPORT_FUNC(pspurpCardLock)
+PSP_EXPORT_FUNC(pspurpCardUnlock)
+PSP_EXPORT_FUNC(pspurpCardState)
+PSP_EXPORT_END
+
 PSP_END_EXPORTS

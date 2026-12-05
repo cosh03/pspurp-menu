@@ -34,6 +34,7 @@
 #include "pspurp_home.h"
 #include "pspurp_controls.h"
 #include "pspurp_journal.h"
+#include "cardio.h"
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
 
@@ -349,6 +350,7 @@ static void brightness_follow(void) {
 static int system_trigger = 1;   /* menu.cfg system_trigger=0: wait for a real HOME press instead */
 int sceImposeHomeButton(int value);   /* sceImpose_driver; meaning unverified */
 
+static char cfg_last[256];   /* menu.cfg as on the card (read or written) */
 static void cfg_load(void) {
 	char t[256];
 	SceUID fd = sceIoOpen(cfg_path, PSP_O_RDONLY, 0);
@@ -357,6 +359,7 @@ static void cfg_load(void) {
 	sceIoClose(fd);
 	if (n <= 0) return;
 	t[n] = 0;
+	if (n < (int)sizeof cfg_last) scpy(cfg_last, t);
 	system_trigger = cfg_get_int(t, "system_trigger", 1) != 0;
 	int b = cfg_get_int(t, "brightness", -1);
 	if (b > 0) b_saved = clamp_b(b);
@@ -369,9 +372,12 @@ static void cfg_save(void) {
 	scat_int(t, b_saved);
 	scat(t, "\n");
 	if (!system_trigger) scat(t, "system_trigger=0\n");
+	/* only when it changed: it used to be rewritten (TRUNC + write) at every close of the menu, right when the
+	 * launcher / game threads start running and writing again */
+	if (!memcmp_(t, cfg_last, slen(t) + 1)) return;
 	SceUID fd = sceIoOpen(cfg_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd >= 0) {
-		sceIoWrite(fd, t, slen(t));
+		if (sceIoWrite(fd, t, slen(t)) == slen(t)) scpy(cfg_last, t);
 		sceIoClose(fd);
 	}
 }
@@ -381,6 +387,12 @@ static void cfg_save(void) {
 static void popup(int on) { sceImposeSetHomePopup(on ? 1 : 0); }
 
 /* ---- pausing the game ------------------------------------------------------------------------------ */
+
+static int menu_card_held, menu_coop;   /* the menu holds the card lock (open .. closed); the launcher idles itself */
+static void menu_card_release(void) {
+	cardio_set_menu_open(0);
+	if (menu_card_held) { menu_card_held = 0; cardio_unlock(); }
+}
 
 #define MAX_THREADS 128
 static SceUID susp[MAX_THREADS];
@@ -508,6 +520,7 @@ static void devpower_check(void) {
 	logs(link ? "devpower: PSPLink loaded: the power switch turns the PSP off" : "devpower: PSPLink ran earlier in this power cycle: the power switch turns the PSP off");
 }
 
+static int pw_card_held;   /* the power callback (main thread) holds the card lock from suspend to resume */
 static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
 	power_flags = flags;
@@ -525,6 +538,9 @@ static int power_cb(int unknown, int flags, void *arg) {
 		int first = !power_quiet;
 		power_suspending = 1;
 		power_quiet = 1;
+		cardio_set_quiet(1);
+		/* no new write of ours (launcher, link, menu) starts while the system goes down; released at resume */
+		if (!pw_card_held && cardio_lock(0)) pw_card_held = 1;
 		pspurp_remote_pause(1);   /* host0: polling stops now, not on the next main-loop pass */
 		dev_usb_stop();
 		if (first && !in_launcher) {
@@ -537,6 +553,8 @@ static int power_cb(int unknown, int flags, void *arg) {
 	if (flags & PSP_POWER_CB_RESUMING) power_suspending = 0;
 	if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
 		power_suspending = 0; power_resumed = 1;
+		cardio_set_quiet(0);
+		if (pw_card_held) { pw_card_held = 0; cardio_unlock(); }
 		dev_resume_t = tty_wake_t = now_ms() | 1;
 		tty_up_since = 0;
 		if (!in_launcher) { logs("power: resumed"); log_flush_x(1); }
@@ -1043,7 +1061,7 @@ static void copy_game_frame(void) {
 
 /* ---- the menu -------------------------------------------------------------------------------------- */
 
-enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM };
+enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM, ACT_BUSY };
 
 #define CE_BYTES ((sizeof(CtlEdit) + 63) & ~63u)
 static SceUID ov_block = -1;
@@ -1054,16 +1072,26 @@ static int shown;
 static volatile unsigned heartbeat;     /* menu thread alive (ms) */
 static volatile int in_menu, rescued;   /* rescued: the watchdog resumed the game */
 
+#define OV_KERNEL_LEFT_KB 256
+#define OV_USER_LEFT_KB 1536
+static int ov_part;
 static int ov_alloc(void) {
 	static const int parts[] = { 1, 2 };   /* kernel, then user (the game is paused while we hold it) */
+	/* never the last of either: the Memory Stick driver breaks the card when a write runs short of memory
+	 * (2026-12-04/05, cardio.c). Kernel: at least OV_KERNEL_LEFT_KB left; user: OV_USER_LEFT_KB */
+	const unsigned need = OV_BYTES + PANEL_BYTES + CE_BYTES;
 	for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, OV_BYTES + PANEL_BYTES + CE_BYTES, NULL);
+		unsigned fr = sceKernelPartitionMaxFreeMemSize(parts[i]), tot = sceKernelPartitionTotalFreeMemSize(parts[i]);
+		unsigned left_kb = parts[i] == 1 ? OV_KERNEL_LEFT_KB : OV_USER_LEFT_KB;
+		if (fr < need || tot < need + left_kb * 1024) continue;
+		ov_block = sceKernelAllocPartitionMemory(parts[i], "pspurp_menu_ov", PSP_SMEM_High, need, NULL);
 		if (ov_block >= 0) {
 			u32 phys = (u32)sceKernelGetBlockHeadAddr(ov_block) & 0x1FFFFFFF;
 			ov_draw = (u16 *)(0x80000000 | phys);
 			ov_show = (void *)(0xA0000000 | phys);
 			panel_buf = ov_draw + OV_BYTES / 2;
 			ce = (CtlEdit *)(ov_draw + (OV_BYTES + PANEL_BYTES) / 2);
+			ov_part = parts[i];
 			return 1;
 		}
 	}
@@ -1094,8 +1122,19 @@ static void close_overlay(void) {
 /* open and run the menu; returns ACT_*. The game stays paused on return (caller resumes). */
 static int run_menu(int system_first) {
 	char line[96];
+	/* the card lock first: no write of ours (launcher, link, menu) is half done while we take memory and pause,
+	 * and none starts until we have closed again (finish) */
+	if (!cardio_lock(2000)) {
+		logs("open: a Memory Stick write is still running after 2 s -> not opened (press HOME again)");
+		return ACT_BUSY;
+	}
+	menu_card_held = 1;
+	unsigned ufree0 = cardio_user_free_kb(), kfree0 = cardio_kernel_free_kb();
 	if (!ov_alloc()) {
-		logs("open: no memory for the overlay -> system HOME");
+		scpy(line, "open: no memory for the overlay (user ");
+		scat_u(line, ufree0); scat(line, " KB, kernel "); scat_u(line, kfree0); scat(line, " KB free) -> system HOME");
+		logs(line);
+		menu_card_release();
 		return ACT_FAIL;
 	}
 	void *top = 0;
@@ -1115,10 +1154,17 @@ static int run_menu(int system_first) {
 	if (has_ctl) load_editor();
 	ui_set_controls(has_ctl ? &ctl : 0);
 	ui_set_editor(has_ctl ? ce : 0);
-	logs("open: pausing");
+	scpy(line, "open: pausing; free user ");
+	scat_u(line, ufree0); scat(line, " KB, kernel "); scat_u(line, kfree0); scat(line, " KB; overlay from partition ");
+	scat_int(line, ov_part);
+	logs(line);
 	heartbeat = now_ms();
 	in_menu = 1;
-	pause_game();
+	cardio_set_menu_open(1);
+	/* the launcher pauses itself while the menu is open (it asks every frame, pspurpCardState): its threads are
+	 * never suspended, so none can stop inside the Memory Stick driver */
+	menu_coop = in_launcher && cardio_coop_recent();
+	if (menu_coop) { paused = 1; nsusp = 0; } else pause_game();
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_IGNORE_BUTTONS);
 	sceDisplayWaitVblankStart();
 	sceDisplayWaitVblankStart();       /* let a GE list already in flight land */
@@ -1152,7 +1198,10 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	MenuView drawn = v;
 	if (sceDisplaySetFrameBufferInternal(0, ov_show, OV_STRIDE, FMT_565, PSP_DISPLAY_SETBUF_NEXTFRAME) < 0) {
 		logs("open: sceDisplaySetFrameBufferInternal failed -> system HOME");
+		resume_game();
+		in_menu = 0;
 		ov_free();
+		menu_card_release();
 		return ACT_FAIL;
 	}
 	shown = 1;
@@ -1163,9 +1212,8 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	scat_int(line, bw);
 	scat(line, " fmt");
 	scat_int(line, fmt);
-	scat(line, ", paused ");
-	scat_int(line, nsusp);
-	scat(line, " threads");
+	scat(line, menu_coop ? ", launcher paused itself" : ", paused ");
+	if (!menu_coop) { scat_int(line, nsusp); scat(line, " threads"); }
 	logs(line);
 
 	u32 last = pad_now();
@@ -1369,6 +1417,7 @@ static void finish(int wait_buttons) {
 	save_controls();   /* the game runs again: file I/O is allowed */
 	save_text_scale();
 	ov_free();
+	menu_card_release();
 }
 
 /* watchdog: if the menu thread stops ticking for 3 s while the game is paused (blocked on a lock a suspended
@@ -1385,6 +1434,9 @@ static int watchdog_thread(SceSize args, void *argp) {
 			rescued = 1;
 			home_disabled_for_good = 1;
 			resume_game();
+			cardio_set_menu_open(0);
+			cardio_force_release();
+			menu_card_held = 0;
 			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
 			sceDisplaySetFrameBufferInternal(0, 0, OV_STRIDE, 0, PSP_DISPLAY_SETBUF_NEXTFRAME);
 			shown = 0;
@@ -1910,6 +1962,8 @@ static int main_thread(SceSize args, void *argp) {
 		pspurp_remote_pause(power_quiet || dev_usb_down || (tty_wake_t && (int)(now_ms() - tty_wake_t) < 3000));
 		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
 			power_quiet = 0;
+			cardio_set_quiet(0);
+			if (pw_card_held) { pw_card_held = 0; cardio_unlock(); }
 			logs("power: quiet timed out (no suspend happened)");
 		}
 		{
@@ -1966,6 +2020,16 @@ static int main_thread(SceSize args, void *argp) {
 			if (t_wake && t >= t_wake) { set_bright(b_saved); t_wake = 0; }
 		}
 		if (!power_quiet) brightness_follow();
+		{   /* card writes the guard refused (cardio.c): low memory / lock busy */
+			static unsigned rm, rb, tk;
+			if (rm != cardio_refused_mem || rb != cardio_refused_busy || tk != cardio_takeovers) {
+				rm = cardio_refused_mem; rb = cardio_refused_busy; tk = cardio_takeovers;
+				char l[120] = "card: writes refused low memory ";
+				scat_u(l, rm); scat(l, ", lock busy "); scat_u(l, rb); scat(l, ", lock taken over "); scat_u(l, tk);
+				scat(l, "; free user "); scat_u(l, cardio_user_free_kb()); scat(l, " KB, kernel "); scat_u(l, cardio_kernel_free_kb()); scat(l, " KB");
+				logs(l);
+			}
+		}
 		log_flush();
 		if (!armed || home_disabled_for_good) continue;
 
@@ -2000,6 +2064,7 @@ static int main_thread(SceSize args, void *argp) {
 		log_flush();
 
 		int act = run_menu(system_first);
+		if (act == ACT_BUSY) { log_flush(); continue; }
 		if (act == ACT_FAIL) {
 			if (paused || shown || ov_block >= 0) finish(0);
 			in_menu = 0;
@@ -2030,6 +2095,10 @@ static int main_thread(SceSize args, void *argp) {
 				/* clean state first: menu closed, frame restored, game threads running, input unmasked (all
 				 * done by finish(1) above); give the game half a second to run, then ask for sleep */
 				sceKernelDelayThreadCB(500000);
+				/* no write of ours may be running into the sleep / power-off: wait for the card lock and keep it
+				 * (the power callback releases it at resume complete) */
+				if (!pw_card_held && cardio_lock(2000)) pw_card_held = 1;
+				if (!pw_card_held) logs("sleep: a Memory Stick write still runs after 2 s; asking anyway");
 				if (devpower) {   /* PSPLink ran in this power cycle: a sleep would never wake */
 					sceIoRemove(devpower_path);
 					logs("devpower: Sleep item -> standby (power off) instead of sleep");
@@ -2108,6 +2177,7 @@ int module_start(SceSize args, void *argp) {
 	}
 	if (kc != PSP_INIT_KEYCONFIG_GAME) return 0;   /* POPS, updater, apps: nothing */
 	log_sema = sceKernelCreateSema("PspurpMenuLog", 0, 1, 1, NULL);
+	cardio_init();
 	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	SceUID wd = sceKernelCreateThread("PspurpMenuWd", watchdog_thread, 0x0F, 0x1000, 0, NULL);
