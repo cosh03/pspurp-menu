@@ -108,7 +108,9 @@ static int tty_ok(void) {
 	return (int)(t - tty_up_since) >= 1500;   /* signed: tty_up_since = t | 1 */
 }
 static unsigned t_quiet_end;
-static char logbuf[1536];
+static char logbuf[4096];
+static volatile unsigned t_home_act, log_first_t;
+
 static int loglen, log_started;
 
 void Kprintf(const char *fmt, ...);
@@ -140,6 +142,7 @@ static void logs(const char *msg) {
 	int n = slen(s);
 	if (!log_lock()) return;
 	if (loglen + n + 1 < (int)sizeof logbuf) {
+		if (!loglen) log_first_t = now_ms() | 1;
 		for (int i = 0; i < n; i++) logbuf[loglen++] = s[i];
 		logbuf[loglen++] = '\n';
 	}
@@ -149,8 +152,16 @@ static void logs(const char *msg) {
 static int in_launcher;   /* loaded in the PSPURP launcher: it logs the sleep itself */
 
 /* force: from the power callback, during the quiet time (one open + write + close, the lines so far) */
+/* HOME was pressed / released at this time (ms, 0 never): menu.log waits until 3 s after the last one, so no card
+ * write of ours is running when the menu opens (2026-12-05: "home: down" was written at the press, the freeze
+ * came in the open right after); lines also wait 2 s to go out together */
 static void log_flush_x(int force) {
 	if (vsh_mode || paused || (power_quiet && !force) || !loglen) return;
+	if (!force) {
+		unsigned t = now_ms();
+		if (t_home_act && (int)(t - t_home_act) < 3000) return;
+		if (log_first_t && (int)(t - log_first_t) < 2000) return;
+	}
 	if (!log_lock()) return;
 	if (!log_started) {   /* keep the previous run (the in-game log survives the launcher's boot after a return / freeze) */
 		char prev[72];
@@ -168,6 +179,7 @@ static void log_flush_x(int force) {
 		log_started = 1;
 	}
 	loglen = 0;
+	log_first_t = 0;
 	log_unlock();
 }
 static void log_flush(void) { log_flush_x(0); }
@@ -1406,6 +1418,7 @@ static void finish(int wait_buttons) {
 	if (wait_buttons) wait_release(USER_BUTTONS, 10000);
 	sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
 	logs("close: input unmasked");
+	t_home_act = now_ms() | 1;   /* menu.log waits 3 s after a close too */
 	int n = nsusp;
 	resume_game();
 	in_menu = 0;
@@ -1646,7 +1659,10 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
  * game still goes to the XMB). The launcher loads its own.
  * While a pspurp-link runs here, the "PspurpMenuLink" thread keeps host0:/pspurp-hello (running=game) and
  * host0:/pspurp-journal current, the way the launcher does on the home screen. */
-static void owner_log(const char *what) { char l[48] = "owner: "; scat(l, what); logs(l); }
+/* owner start / stop: console only, never menu.log (a card write per button burst all session long; 2026-12-05) */
+static void owner_log(const char *what) {
+	if (tty_ok() && linked((void *)Kprintf)) Kprintf("pspurp_menu: owner: %s\n", what);
+}
 static int link_here;        /* pspurp-link loaded / found in this game */
 static int link_user;        /* ... in user mode */
 static char game_id[48];
@@ -2052,6 +2068,7 @@ static int main_thread(SceSize args, void *argp) {
 		static int selftest_n;   /* three open/close rounds: 12 s, 22 s, 32 s after start */
 		if (selftest_n < 3 && t - t_start > 12000u + 10000u * selftest_n) { selftest_n++; open = 1; logs("selftest: opening the menu"); }
 #endif
+		if (b & PSP_CTRL_HOME) t_home_act = t | 1;
 		if (pr & PSP_CTRL_HOME) { home_down = 1; t_home = t; logs("home: down"); }
 		else if (home_down && !(b & PSP_CTRL_HOME)) { home_down = 0; open = 1; }
 		else if (home_down && t - t_home >= HOLD_MS) {
