@@ -31,6 +31,7 @@
 #include "ui.h"
 #include <pspusb.h>
 #include "pspurp_remote.h"
+#include "pspurp_home.h"
 #include "pspurp_controls.h"
 #include "pspurp_journal.h"
 
@@ -80,9 +81,13 @@ static int linked(void *stub) { return stub && ((*(volatile u32 *)stub) >> 26) =
 
 /* ---- paths, log ------------------------------------------------------------------------------------ */
 
-static char boot_file[160];
+static char boot_file[192];
 static char root[8] = "ms0:";        /* storage our files live on */
-static char cfg_path[64], log_path[64], launcher[80];
+static char cfg_path[64], log_path[64], launcher[PSPURP_HOME_MAX + 16];
+/* the launcher's folder (pspurp_home.h: <dev>:/PSP/PSPURP/home.txt, else <dev>:/PSP/GAME/PSPURP; may be in a
+ * CAT_ category folder) and the same without the device, for matching boot paths */
+static char home[PSPURP_HOME_MAX], home_rel[PSPURP_HOME_MAX + 24];
+static int home_txt;   /* home came from home.txt */
 static int has_launcher, is_ags, is_love, model = -1;
 static int paused;                     /* game threads suspended: no file I/O */
 /* the system is going to sleep (our request or the power switch) until resume + 1 s: no I/O of any kind (a
@@ -172,6 +177,14 @@ static int exists(const char *p) {
 	return sceIoGetstat(p, &st) >= 0;
 }
 
+/* home_rel + tail (one static buffer: use the result before the next call) */
+static const char *home_of(const char *tail) {
+	static char b[PSPURP_HOME_MAX + 40];
+	scpy(b, home_rel);
+	scat(b, tail);
+	return b;
+}
+
 static void find_paths(void) {
 	const char *f = sceKernelInitFileName();
 	scpy(boot_file, f ? f : "");
@@ -183,17 +196,19 @@ static void find_paths(void) {
 	for (int pass = 0; pass < 2 && !chosen; pass++)
 		for (int i = 0; i < 3 && !chosen; i++) {
 			if (!cands[i]) continue;
-			char p[80];
-			scpy(p, cands[i]);
-			scat(p, pass == 0 ? "/PSP/GAME/PSPURP/EBOOT.PBP" : "/PSP");
+			char p[PSPURP_HOME_MAX + 16];
+			if (pass == 0) { pspurp_home_get(cands[i], p, PSPURP_HOME_MAX); scat(p, "/EBOOT.PBP"); }
+			else { scpy(p, cands[i]); scat(p, "/PSP"); }
 			if (exists(p)) {
 				scpy(root, cands[i]);
 				chosen = 1;
 				if (pass == 0) has_launcher = 1;
 			}
 		}
-	scpy(launcher, root);
-	scat(launcher, "/PSP/GAME/PSPURP/EBOOT.PBP");
+	home_txt = pspurp_home_get(root, home, sizeof home);
+	scpy(launcher, home);
+	scat(launcher, "/EBOOT.PBP");
+	{ const char *c = home; while (*c && *c != ':') c++; scpy(home_rel, *c ? c + 1 : home); }   /* "/PSP/GAME/..." */
 	char dir[48];
 	scpy(dir, root);
 	scat(dir, "/PSP/PSPURP");
@@ -202,7 +217,7 @@ static void find_paths(void) {
 	scat(cfg_path, "/menu.cfg");
 	scpy(log_path, dir);
 	scat(log_path, "/menu.log");
-	in_launcher = ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP");
+	in_launcher = ci_contains(boot_file, home_of("/EBOOT.PBP"));
 	/* sceKernelInitFileName() is empty after any LoadExec that did not come from the XMB: the launcher's
 	 * restart after an update, pspurp_boot.prx, a player returning to it. Taken for a game there, the plugin
 	 * loaded its own PSPLink and ran a second sleep handler next to the launcher's (stopping/restarting the
@@ -213,9 +228,9 @@ static void find_paths(void) {
 		if (!boot_file[0]) scpy(boot_file, launcher);
 	}
 	/* our AGS player has the Select+L screen-mode chord */
-	is_ags = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/ags/");
+	is_ags = ci_contains(boot_file, home_of("/players/ags/"));
 	/* our LÖVE player (players/love, or a test copy players/love-*) */
-	is_love = ci_contains(boot_file, "/PSP/GAME/PSPURP/players/love");
+	is_love = ci_contains(boot_file, home_of("/players/love"));
 }
 
 /* ---- brightness, config ---------------------------------------------------------------------------- */
@@ -612,12 +627,12 @@ static int read_love_mouse(void) {
 
 /* ---- AGS screen mode ------------------------------------------------------------------------------- */
 
-static char game_dir[96];   /* the game folder, from the launcher's state.txt (last=<id>) */
+static char game_dir[PSPURP_HOME_MAX + 56];   /* the game folder, from the launcher's state.txt (last=<id>) */
 
 static void find_game_dir(void) {
-	char p[80], t[400];
-	scpy(p, root);
-	scat(p, "/PSP/GAME/PSPURP/state.txt");
+	char p[PSPURP_HOME_MAX + 16], t[400];
+	scpy(p, home);
+	scat(p, "/state.txt");
 	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 	if (fd < 0) return;
 	int n = sceIoRead(fd, t, sizeof t - 1);
@@ -632,8 +647,8 @@ static void find_game_dir(void) {
 			while (*q && *q != '\r' && *q != '\n' && *q != '/' && k < 47) id[k++] = *q++;
 			id[k] = 0;
 			if (!k) return;
-			scpy(game_dir, root);
-			scat(game_dir, "/PSP/GAME/PSPURP/games/");
+			scpy(game_dir, home);
+			scat(game_dir, "/games/");
 			scat(game_dir, id);
 			return;
 		}
@@ -1413,7 +1428,7 @@ static void quit_game_then_back(void) {
 static void back_to_pspurp(void) {
 	cfg_save();
 	if (has_launcher && exists(launcher)) {
-		static char args[128];
+		static char args[256];
 		int n = 0;
 		for (int i = 0; launcher[i]; i++) args[n++] = launcher[i];
 		args[n++] = 0;
@@ -1571,7 +1586,7 @@ static int handover_tick(u32 b, u32 pr, int *ignore_home) {
 /* ---- main thread ----------------------------------------------------------------------------------- */
 
 /* ---- the PC link in games ------------------------------------------------------------------------------
- * Developer mode (<root>/PSP/GAME/PSPURP/dev.txt): pspurp-link with its developer extras ("dev"), or the old
+ * Developer mode (<home>/dev.txt, home = PSP/GAME/PSPURP or its CAT_ folder): pspurp-link with its developer extras ("dev"), or the old
  * PSPLink when dev.txt says link=psplink; remote input as before. Otherwise the everyday link: the launcher
  * leaves <root>/PSP/PSPURP/link.txt when it had pspurp-link up with the cable in at the launch, and the plugin
  * loads pspurp-link in "user" mode (host0: + its own power callback) into the game. Either way argv[0] = the
@@ -1585,9 +1600,9 @@ static int link_user;        /* ... in user mode */
 static char game_id[48];
 
 static void dev_psplink(void) {
-	char p[80], mk[48], prx[80], args[220];
-	scpy(p, root);
-	scat(p, "/PSP/GAME/PSPURP/dev.txt");
+	char p[PSPURP_HOME_MAX + 16], mk[48], prx[80], args[320];
+	scpy(p, home);
+	scat(p, "/dev.txt");
 	scpy(mk, root);
 	scat(mk, "/PSP/PSPURP/link.txt");
 	int dev = exists(p), user = !dev && exists(mk);
@@ -1605,7 +1620,7 @@ static void dev_psplink(void) {
 		dev_ours = !ci_contains(t, "link=psplink");   /* pspurp-link unless the old PSPLink is asked for */
 	}
 	dev_link_owner = dev;
-	if (ci_contains(boot_file, "/PSP/GAME/PSPURP/EBOOT.PBP") || ci_contains(boot_file, "/PSPLINK/") || ci_contains(boot_file, "/PSPURPLINK/")) {
+	if (ci_contains(boot_file, home_of("/EBOOT.PBP")) || ci_contains(boot_file, "/PSPLINK/") || ci_contains(boot_file, "/PSPURPLINK/")) {
 		dev_link_owner = 0;   /* the launcher / the link's own EBOOT own the link and its sleep handling */
 		if (dev) pspurp_remote_start(1);
 		return;
@@ -1762,9 +1777,9 @@ static void link_prepare(void) {
 		card_free_mb = di.free_clusters * ckb / 1024;
 		card_total_mb = di.max_clusters * ckb / 1024;
 	}
-	char p[80], t[512];
-	scpy(p, root);
-	scat(p, "/PSP/GAME/PSPURP/device.json");
+	char p[PSPURP_HOME_MAX + 16], t[512];
+	scpy(p, home);
+	scat(p, "/device.json");
 	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 	int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
 	if (fd >= 0) sceIoClose(fd);
@@ -1820,6 +1835,14 @@ static int main_thread(SceSize args, void *argp) {
 	scat(line, " saved ");
 	scat_int(line, b_saved);
 	logs(line);
+	{
+		char hl[PSPURP_HOME_MAX + 64] = "home ";
+		scat(hl, home);
+		scat(hl, home_txt ? " (home.txt)" : " (default)");
+		scat(hl, in_launcher ? " in launcher" : "");
+		scat(hl, is_love ? " love" : "");
+		logs(hl);
+	}
 
 	/* everything HOME handling needs; if one is missing we leave HOME to the system */
 	void *need[] = { (void *)sceImposeSetHomePopup, (void *)sceImposeGetHomePopup,
