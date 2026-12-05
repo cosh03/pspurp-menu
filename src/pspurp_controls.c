@@ -186,8 +186,15 @@ int pspurp_controls_load(pspurp_controls *c, const char *game_dir, const char *e
             c->source = PCTL_SRC_GAME;
             if (!c->engine[0] && engine) pctl_copy(c->engine, engine, sizeof c->engine);
             for (i = 0; i < PCTL_N; i++) if (!c->act[i][0]) missing = 1;
-            if (c->preset[0] && missing)
-                pspurp_controls_fill(c, c->preset, read_text(PCTL_PRESETS_PATH) >= 0 ? filebuf : 0);
+            if (c->preset[0] && missing) {
+                /* PCTL_PRESETS_PATH on the game's own device (ef0: on a PSP Go's internal storage) */
+                int d = 0;
+                while (game_dir[d] && game_dir[d] != ':' && d < 6) d++;
+                pos = 0;
+                if (game_dir[d] == ':') { pos = append(path, 0, d + 2, game_dir); pos = append(path, pos, sizeof path, PCTL_PRESETS_PATH + 4); }
+                else pos = append(path, 0, sizeof path, PCTL_PRESETS_PATH);
+                pspurp_controls_fill(c, c->preset, read_text(path) >= 0 ? filebuf : 0);
+            }
             return 1;
         }
         pspurp_controls_clear(c);
