@@ -1137,8 +1137,14 @@ static int run_menu(int system_first) {
 	/* the card lock first: no write of ours (launcher, link, menu) is half done while we take memory and pause,
 	 * and none starts until we have closed again (finish) */
 	if (!cardio_lock(2000)) {
-		logs("open: a Memory Stick write is still running after 2 s -> not opened (press HOME again)");
-		return ACT_BUSY;
+		/* over the launcher: not opened (it pauses itself, HOME again opens it); over a game its threads must not
+		 * be suspended in the middle of that write: the system HOME menu instead (it does not suspend them) */
+		if (in_launcher) {
+			logs("open: a Memory Stick write is still running after 2 s -> not opened (press HOME again)");
+			return ACT_BUSY;
+		}
+		logs("open: a Memory Stick write of the game is still running after 2 s -> system HOME");
+		return ACT_FAIL;
 	}
 	menu_card_held = 1;
 	unsigned ufree0 = cardio_user_free_kb(), kfree0 = cardio_kernel_free_kb();
