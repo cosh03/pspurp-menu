@@ -1483,6 +1483,7 @@ static int clean_quit_player(void) {
 #define QUIT_WAIT_MS 4000   /* AGS needs the combo held 1 s (at 4-10 fps); Ren'Py's leave waits up to ~1.5 s */
 
 static void back_to_pspurp(void);
+static const char *back_tag = "pspurp-return=menu";   /* argv[1] for the launcher */
 /* "Back to PSPURP" with the game running again (finish(1) resumed it): a LoadExec from here while the game's
  * threads are mid-call (the Ren'Py player's sceMp3 / sceMpeg decoder threads) froze the PSP (HW 2026-12-04). Our
  * players are asked to quit themselves first (L + R + Start held through the button intercept, as for the AGS
@@ -1508,7 +1509,7 @@ static void back_to_pspurp(void) {
 		int n = 0;
 		for (int i = 0; launcher[i]; i++) args[n++] = launcher[i];
 		args[n++] = 0;
-		const char *tag = "pspurp-return=menu";
+		const char *tag = back_tag;
 		for (int i = 0; tag[i]; i++) args[n++] = tag[i];
 		args[n++] = 0;
 		struct SceKernelLoadExecVSHParam p;
@@ -1888,6 +1889,49 @@ static void link_prepare(void) {
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 }
 
+/* ---- game exits go back to the launcher (owner 2026-12-06) ---------------------------------------------
+ * sceKernelExitGame / sceKernelExitGameWithStatus from a game started from PSPURP (a player's error screen or
+ * its failed chain-load, libc exit(), a crash handler, pspurp-link) used to drop to the XMB, and from there only
+ * the owner could get back. Both syscalls are patched: in a game (not the launcher itself, launcher present)
+ * they LoadExec the launcher (back_to_pspurp, argv[1] pspurp-return=exit) from a kernel thread of our own (its
+ * stack, not the caller's small syscall stack); the caller sleeps until the reboot. The system HOME dialog's
+ * "Quit game" (hstate H_DIALOG) still goes to the XMB like every PSP game. */
+static void *exit_orig, *exit_status_orig;
+static volatile int exit_busy;
+static int exit_back_thread(SceSize a, void *p) {
+	(void)a; (void)p;
+	back_tag = "pspurp-return=exit";
+	back_to_pspurp();   /* LoadExec; if it fails: sceKernelExitVSHVSH */
+	return 0;
+}
+static int exit_redirect(const char *what) {
+	if (in_launcher || !has_launcher || hstate == H_DIALOG || exit_busy++) return 0;
+	u32 k1 = pspSdkSetK1(0);
+	logs(what);
+	log_flush();
+	SceUID th = sceKernelCreateThread("PspurpMenuExit", exit_back_thread, 0x10, 0x4000, 0, NULL);
+	if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) { pspSdkSetK1(k1); return 0; }
+	for (;;) sceKernelSleepThread();   /* the LoadExec reboots the kernel */
+}
+static void exit_hook(void) {
+	exit_redirect("exit hook: sceKernelExitGame -> launcher");
+	((void (*)(void))exit_orig)();
+}
+static void exit_status_hook(int status) {
+	exit_redirect("exit hook: sceKernelExitGameWithStatus -> launcher");
+	((void (*)(int))exit_status_orig)(status);
+}
+static void exit_hook_install(void) {
+	if (in_launcher || !has_launcher) return;
+	if (!linked((void *)sctrlHENFindFunction) || !linked((void *)sctrlHENPatchSyscall)) { logs("exit hook: no systemctrl"); return; }
+	exit_orig = (void *)sctrlHENFindFunction("sceLoadExec", "LoadExecForUser", 0x05572A5F);
+	exit_status_orig = (void *)sctrlHENFindFunction("sceLoadExec", "LoadExecForUser", 0x2AC9954B);
+	if (exit_orig) sctrlHENPatchSyscall(exit_orig, (void *)exit_hook);
+	if (exit_status_orig) sctrlHENPatchSyscall(exit_status_orig, (void *)exit_status_hook);
+	sctrlFlushCache();
+	logs(exit_orig ? (exit_status_orig ? "exit hook: on (ExitGame, ExitGameWithStatus)" : "exit hook: on (ExitGame)") : "exit hook: ExitGame not found");
+}
+
 static int main_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	sceKernelDelayThread(1500000);
@@ -1922,6 +1966,7 @@ static int main_thread(SceSize args, void *argp) {
 		scat(hl, is_love ? " love" : "");
 		logs(hl);
 	}
+	exit_hook_install();
 
 	/* everything HOME handling needs; if one is missing we leave HOME to the system */
 	void *need[] = { (void *)sceImposeSetHomePopup, (void *)sceImposeGetHomePopup,
