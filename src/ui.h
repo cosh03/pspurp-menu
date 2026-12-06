@@ -34,8 +34,8 @@ typedef struct {
 	int bright, bright_min, bright_max;  /* bright -1 = unknown */
 	int sel;                 /* selected item (ITEM_*) */
 	int has_screen;          /* show "Screen mode" */
-	int has_mouse;           /* show "Mouse cursor" (LÖVE player) */
-	int mouse_on;            /* its state, from the player's love-mouse.txt */
+	int has_mouse;           /* show "Mouse cursor" (LÖVE / Ren'Py player) */
+	int mouse_on;            /* its state, from the player's <engine>-mouse.txt */
 	int system_wait;         /* "press HOME for the system menu" state */
 	int has_back;            /* launcher found */
 	char screen_name[16];    /* current AGS screen mode ("" = unknown) */

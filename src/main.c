@@ -641,13 +641,15 @@ static void inject_chord(u32 second, int rest) {   /* Select held, then `second`
 }
 static void inject_screen_chord(int rest) { inject_chord(PSP_CTRL_LTRIGGER, rest); }
 
-/* ---- LÖVE virtual mouse: the player writes <dev>/PSP/PSPURP/love-mouse.txt ("on" / "off") at start and on every
- * change; Select+R in the game turns it on / off. Returns 1 on, 0 off, -1 no file (an older player). */
+/* ---- a player's mouse cursor: the player writes <dev>/PSP/PSPURP/<engine>-mouse.txt ("on" / "off") at start and
+ * on every change; Select+R in the game turns it on / off. LÖVE: love-mouse.txt; Ren'Py: renpy-mouse.txt (written
+ * with a delay after the chord, the card lock being ours while the menu is open). Returns 1 on, 0 off, -1 no file. */
+static const char *mouse_file = "/PSP/PSPURP/love-mouse.txt";
 static int read_love_mouse(void) {
 	if (paused) return -1;
 	char p[80], t[8];
 	scpy(p, root);
-	scat(p, "/PSP/PSPURP/love-mouse.txt");
+	scat(p, mouse_file);
 	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 	if (fd < 0) return -1;
 	int n = sceIoRead(fd, t, sizeof t - 1);
@@ -1167,7 +1169,9 @@ static int run_menu(int system_first) {
 	/* our LÖVE player: by EBOOT path, or (boot file unknown, e.g. started from the launcher in developer mode) by its
 	 * module name ("PSPURP LOVE"; "Balatro" = LÖVE players built before the rename) */
 	int love = is_love || (module_loaded("PSPURP LOVE") || module_loaded("Balatro"));
-	int lmouse = love ? read_love_mouse() : -1;
+	int renpy = !love && module_loaded("PSPURPRenPy");
+	mouse_file = renpy ? "/PSP/PSPURP/renpy-mouse.txt" : "/PSP/PSPURP/love-mouse.txt";
+	int lmouse = love || renpy ? read_love_mouse() : -1;
 	int has_ctl = load_controls();
 	if (has_ctl) load_editor();
 	ui_set_controls(has_ctl ? &ctl : 0);
@@ -1379,7 +1383,8 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 					inject_chord(PSP_CTRL_RTRIGGER, SCE_CTRL_MASK_IGNORE_BUTTONS);
 					sceKernelDelayThread(400000);
 					int mo = read_love_mouse();
-					if (mo >= 0) v.mouse_on = mo;
+					if (mo >= 0 && (love || mo != v.mouse_on)) v.mouse_on = mo;
+					else if (!love) v.mouse_on = !v.mouse_on;   /* (Ren'Py writes its file later: the chord toggled it) */
 					heartbeat = now_ms();
 					pause_game();
 					sceDisplayWaitVblankStart();
