@@ -1484,6 +1484,7 @@ static int clean_quit_player(void) {
 
 static void back_to_pspurp(void);
 static const char *back_tag = "pspurp-return=menu";   /* argv[1] for the launcher */
+static volatile int exit_busy;   /* the exit hook below is already going back to the launcher */
 /* "Back to PSPURP" with the game running again (finish(1) resumed it): a LoadExec from here while the game's
  * threads are mid-call (the Ren'Py player's sceMp3 / sceMpeg decoder threads) froze the PSP (HW 2026-12-04). Our
  * players are asked to quit themselves first (L + R + Start held through the button intercept, as for the AGS
@@ -1496,8 +1497,10 @@ static void quit_game_then_back(void) {
 	log_flush();
 	sceCtrlSetButtonIntercept(combo, SCE_CTRL_MASK_APPLY_BUTTONS);
 	unsigned t0 = now_ms();
-	while ((int)(now_ms() - t0) < QUIT_WAIT_MS) sceKernelDelayThreadCB(50000);
+	while ((int)(now_ms() - t0) < QUIT_WAIT_MS && !exit_busy) sceKernelDelayThreadCB(50000);
 	sceCtrlSetButtonIntercept(combo, SCE_CTRL_MASK_NO_MASK);
+	/* the game quit via sceKernelExitGame: the exit hook's LoadExec runs, never a second one from here */
+	if (exit_busy) { for (;;) sceKernelSleepThreadCB(); }
 	logs("back: game still running after the quit wait -> LoadExec");
 	back_to_pspurp();
 }
@@ -1897,7 +1900,6 @@ static void link_prepare(void) {
  * stack, not the caller's small syscall stack); the caller sleeps until the reboot. The system HOME dialog's
  * "Quit game" (hstate H_DIALOG) still goes to the XMB like every PSP game. */
 static void *exit_orig, *exit_status_orig;
-static volatile int exit_busy;
 static int exit_back_thread(SceSize a, void *p) {
 	(void)a; (void)p;
 	back_tag = "pspurp-return=exit";
