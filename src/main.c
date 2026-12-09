@@ -1027,6 +1027,10 @@ static void save_controls(void) {
 	if (power_quiet || power_suspending) { logs("controls: changes not written (system suspending)"); return; }
 	char p[200];
 	int any = 0;
+	if (ce->presets_len < 0 || ce->presets_len >= CE_PRESETS_MAX) {   /* never write past the buffer */
+		logs("controls: editor state bad, nothing written");
+		return;
+	}
 	if (ce->saved_preset) {
 		ctl_dir_path(p, 0);
 		sceIoMkdir(p, 0777);
@@ -1105,6 +1109,11 @@ static int ov_alloc(void) {
 			ov_show = (void *)(0xA0000000 | phys);
 			panel_buf = ov_draw + OV_BYTES / 2;
 			ce = (CtlEdit *)(ov_draw + (OV_BYTES + PANEL_BYTES) / 2);
+			/* partition memory is not cleared: zero the editor now, not only in load_editor() (which runs only
+			 * when the game has controls), else save_controls() at close reads old memory as "edits" /
+			 * "saved_preset" (HW 2026-12-09, HOME over the launcher: 2.8 MB of launcher pixels written as
+			 * presets.cfg, the last game's controls.cfg replaced) */
+			mzero(ce, sizeof *ce);
 			ov_part = parts[i];
 			return 1;
 		}
