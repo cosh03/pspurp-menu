@@ -4,3 +4,7 @@ out/
 src/exports.c
 *.prx
 local.env
+tests/crashtest/*.o
+tests/crashtest/*.elf
+tests/crashtest/*.SFO
+tests/crashtest/*.PBP

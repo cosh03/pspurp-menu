@@ -47,9 +47,24 @@ static void fill(uint16_t *d, int x, int y, int w, int h, uint16_t c) {
 	}
 }
 
+/* 7x7 face-button symbols (bit 6 = left); sym_lr: the d-pad's Left / Right pair */
+static const unsigned char sym_tri[7] = { 0x08, 0x14, 0x14, 0x22, 0x22, 0x41, 0x7F };
+static const unsigned char sym_cir[7] = { 0x1C, 0x22, 0x41, 0x41, 0x41, 0x22, 0x1C };
+static const unsigned char sym_crs[7] = { 0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41 };
+static const unsigned char sym_sqr[7] = { 0x7F, 0x41, 0x41, 0x41, 0x41, 0x41, 0x7F };
+static const unsigned char sym_lr[7] = { 0x00, 0x14, 0x36, 0x77, 0x36, 0x14, 0x00 };
+
 static void glyph(uint16_t *d, int x, int y, char ch, int scale, uint16_t c) {
 	if (ch == UI_DOT) {   /* middle dot (the font is ASCII only) */
 		fill(d, x + 2 * scale, y + 3 * scale, 2 * scale, 2 * scale, c);
+		return;
+	}
+	if (ch == UI_CROSS || ch == UI_CIRCLE || ch == UI_LR) {   /* button symbols: accent, the shadow stays */
+		const unsigned char *s = ch == UI_CROSS ? sym_crs : ch == UI_CIRCLE ? sym_cir : sym_lr;
+		uint16_t sc = c == C_SHADOW ? c : C_ACCENT;
+		for (int r = 0; r < 7; r++)
+			for (int b = 0; b < 7; b++)
+				if (s[r] & (0x40 >> b)) fill(d, x + b * scale, y + r * scale, scale, scale, sc);
 		return;
 	}
 	if (ch < 32 || ch > 126) ch = '?';
@@ -271,23 +286,23 @@ static void draw(uint16_t *d, const MenuView *v) {
 	int fy = PY + PH - 16;
 	fill(d, PX + 10, fy - 6, PW - 20, 1, C_BAR_BG);
 	if (v->system_wait)
-		text(d, PX + 12, fy, "Press HOME for the system menu   O back", 1, C_ACCENT);
+		text(d, PX + 12, fy, "Press HOME for the system menu   \x03 back", 1, C_ACCENT);
 	else if (v->sel == ITEM_SYSTEM)
-		text(d, PX + 12, fy, "X opens the system HOME menu", 1, C_DIM);
+		text(d, PX + 12, fy, "\x02 opens the system HOME menu", 1, C_DIM);
 	else if (v->sel == ITEM_SCREEN)
 		text(d, PX + 12, fy, "Tip: Select + L switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_TEXT)
-		text(d, PX + 12, fy, "<- -> speech and labels size   O resume", 1, C_DIM);
+		text(d, PX + 12, fy, "\x04 speech and labels size   \x03 resume", 1, C_DIM);
 	else if (v->sel == ITEM_MOUSE)
 		text(d, PX + 12, fy, "Tip: Select + R switches this during play", 1, C_DIM);
 	else if (v->sel == ITEM_CONTROLS)
-		text(d, PX + 12, fy, "X edits this game's buttons   O resume", 1, C_DIM);
+		text(d, PX + 12, fy, "\x02 edits this game's buttons   \x03 resume", 1, C_DIM);
 	else if (v->sel == ITEM_BRIGHT)
-		text(d, PX + 12, fy, "<- -> fine   L R big steps   O resume", 1, C_DIM);
+		text(d, PX + 12, fy, "\x04 fine   L R big steps   \x03 resume", 1, C_DIM);
 	else if (v->sel == ITEM_VOLUME)
-		text(d, PX + 12, fy, "<- -> volume   L R big steps   O resume", 1, C_DIM);
+		text(d, PX + 12, fy, "\x04 volume   L R big steps   \x03 resume", 1, C_DIM);
 	else
-		text(d, PX + 12, fy, "X choose   O resume   hold HOME: system", 1, C_DIM);
+		text(d, PX + 12, fy, "\x02 choose   \x03 resume   hold HOME: system", 1, C_DIM);
 }
 
 int cfg_get_int(const char *t, const char *key, int def) {
@@ -379,11 +394,6 @@ static void fit(char *o, const char *s, int max) {
 	while ((o[i] = a[i])) i++;
 }
 
-/* 7x7 face-button symbols (bit 6 = left) */
-static const unsigned char sym_tri[7] = { 0x08, 0x14, 0x14, 0x22, 0x22, 0x41, 0x7F };
-static const unsigned char sym_cir[7] = { 0x1C, 0x22, 0x41, 0x41, 0x41, 0x22, 0x1C };
-static const unsigned char sym_crs[7] = { 0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41 };
-static const unsigned char sym_sqr[7] = { 0x7F, 0x41, 0x41, 0x41, 0x41, 0x41, 0x7F };
 
 static void sym(uint16_t *d, int x, int y, const unsigned char *s, uint16_t c) {
 	for (int r = 0; r < 7; r++)
@@ -399,7 +409,7 @@ static void outline(uint16_t *d, int x, int y, int w, int h, uint16_t c) {
 }
 
 static int mapped(int i) {
-	const char *a = g_ctl ? g_ctl->act[i] : "";
+	const char *a = g_ed && g_ctl == g_ed->c ? ce_value(g_ed, i) : g_ctl ? g_ctl->act[i] : "";   /* Godot: game's map */
 	return !pctl_strieq(a, "none") && !(a[0] == 0 && g_ctl && g_ctl->source == PCTL_SRC_NONE);
 }
 
@@ -425,7 +435,7 @@ static void draw_map(uint16_t *d, int top, int sel) {
 	/* screen */
 	fill(d, cx - 58, top + 14, 116, 42, C_EDGE);
 	fill(d, cx - 57, top + 15, 114, 40, C_BG);
-	const char *sm = g_ctl && g_ctl->stick[0] ? g_ctl->stick : "default";
+	const char *sm = ce_stick_label(g_ctl ? g_ctl->stick : "");
 	char b[24] = "Stick: ";
 	int k = 7;
 	for (int i = 0; sm[i] && k < 23; i++) b[k++] = sm[i];
@@ -529,11 +539,11 @@ static void draw_rows(uint16_t *d, const CtlEdit *e) {
 		const char *name = row == CE_ROW_RESET && !e->has_auto ? "Reset to default" : names[r];
 		text(d, PX + 16, y, name, 1, sel ? C_TEXT : C_DIM);
 		v[0] = 0;
-		if (row == CE_ROW_STICK) cat(v, e->c->stick[0] ? e->c->stick : "default");
+		if (row == CE_ROW_STICK) cat(v, ce_stick_label(e->c->stick));
 		else if (row == CE_ROW_PRESET) {
 			if (e->npl) fit(v, e->pl[e->pl_sel].name, 20);
 			else cat(v, "-");
-		} else if (row == CE_ROW_SYSTEM) cat(v, "locked");
+		} else if (row == CE_ROW_SYSTEM) cat(v, "Locked");
 		if (!v[0]) continue;
 		int arrows = sel && (row == CE_ROW_STICK || row == CE_ROW_PRESET);
 		int vx = PX + PW - 16 - text_w(v, 1) - (arrows ? 10 : 0);
@@ -570,7 +580,7 @@ static void draw_game(uint16_t *d, const CtlEdit *e, int fy) {
 			fit(f, b, COLS - 4);
 			text(d, PX + 26, y, f, 1, sel || cur ? C_TEXT : C_DIM);
 		}
-		text(d, PX + 12, fy, "X set (replaces)   O cancel", 1, C_DIM);
+		text(d, PX + 12, fy, "\x02 set (replaces)   \x03 cancel", 1, C_DIM);
 		return;
 	}
 	int bad = ce_game_unmapped(e);
@@ -622,9 +632,9 @@ static void draw_game(uint16_t *d, const CtlEdit *e, int fy) {
 		fill(d, PX + PW - 9, GV_Y - 2, 2, th, C_BAR_BG);
 		fill(d, PX + PW - 9, by, 2, bh, C_ACCENT);
 	}
-	const char *hint = e->msg[0] ? e->msg : e->n_game ? "X set button  O back  SELECT map" : "O back   SELECT button map";
+	const char *hint = e->msg[0] ? e->msg : e->n_game ? "\x02 set button   \x03 back   SELECT map" : "\x03 back   SELECT button map";
 	fit(f, hint, COLS + 2);
-	text(d, PX + 12, fy, f, 1, e->msg[0] ? C_ACCENT : C_DIM);
+	text(d, PX + 12, fy, f, 1, e->msg[0] ? (e->msg_err ? C_WARN : C_ACCENT) : C_DIM);
 }
 
 static void draw_controls(uint16_t *d, const MenuView *v) {
@@ -659,12 +669,13 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 	int fy = PY + PH - 16;
 	fill(d, PX + 10, fy - 6, PW - 20, 1, C_BAR_BG);
 	if (!e || !c) {
-		text(d, PX + 12, fy, "O back", 1, C_DIM);
+		text(d, PX + 12, fy, "\x03 back", 1, C_DIM);
 		return;
 	}
 	if (e->list) {
 		draw_list(d, e);
-		text(d, PX + 12, fy, e->list == CE_LIST_PICK ? "X set   O cancel   L R page" : "O back   these can't change",
+		text(d, PX + 12, fy, e->list == CE_LIST_PICK ? (e->list_n > CE_LIST_VIS ? "\x02 set   \x03 cancel   L R page" : "\x02 set   \x03 cancel")
+		                     : "\x03 back   these can't change",
 		     1, C_DIM);
 		return;
 	}
@@ -673,7 +684,7 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 	int btn = e->cur < PCTL_N ? e->cur : e->last_btn;
 	b[0] = 0;
 	cat(cat(b, pspurp_ctl_glyphs[btn]), ": ");
-	value_text(b, sizeof b, c->act[btn]);
+	value_text(b, sizeof b, ce_value(e, btn));   /* a Godot button controls.cfg leaves empty: the game's own map */
 	char f[48];
 	fit(f, b, COLS);
 	text(d, PX + 14, INFO_Y, f, 1, e->cur < PCTL_N ? C_TEXT : C_DIM);
@@ -702,12 +713,12 @@ static void draw_controls(uint16_t *d, const MenuView *v) {
 	draw_rows(d, e);
 	/* footer: the last action's message, else what the keys do here */
 	const char *hint = e->msg[0] ? e->msg
-	                 : e->cur < PCTL_N ? "X change   O back   d-pad: pick a button"
-	                 : e->cur == CE_ROW_STICK ? "<- -> what the stick does   O back"
-	                 : e->cur == CE_ROW_PRESET ? "<- -> choose   X use it   O back"
-	                 : e->cur == CE_ROW_SAVE ? "X saves this layout as a preset"
-	                 : e->cur == CE_ROW_RESET ? (e->has_auto ? "X back to the detected mapping" : "X back to the engine default")
-	                 : "X shows the fixed shortcuts";
+	                 : e->cur < PCTL_N ? "\x02 change   \x03 back   d-pad: pick a button"
+	                 : e->cur == CE_ROW_STICK ? "\x04 what the stick does   \x03 back"
+	                 : e->cur == CE_ROW_PRESET ? "\x04 choose   \x02 use it   \x03 back"
+	                 : e->cur == CE_ROW_SAVE ? "\x02 saves this layout as a preset"
+	                 : e->cur == CE_ROW_RESET ? (e->has_auto ? "\x02 back to the detected mapping" : "\x02 back to the engine default")
+	                 : "\x02 shows the fixed shortcuts";
 	fit(f, hint, COLS + 2);
-	text(d, PX + 12, fy, f, 1, e->msg[0] ? C_ACCENT : C_DIM);
+	text(d, PX + 12, fy, f, 1, e->msg[0] ? (e->msg_err ? C_WARN : C_ACCENT) : C_DIM);
 }

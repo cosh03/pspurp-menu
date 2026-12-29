@@ -6,11 +6,11 @@
  *
  * controls.cfg (ms0:/PSP/GAME/PSPURP/games/<id>/controls.cfg) is a flat "key = value" file:
  *     version = 1
- *     engine  = love                    love | pico8 | tic80 | ags | easyrpg | bitsy | retro
+ *     engine  = love                    love | pico8 | tic80 | ags | easyrpg | bitsy | retro | godot | gamemaker
  *     preset  = love-keyboard           the preset it was made from (inputs not listed come from it)
  *     name    = LÖVE keyboard           shown in the HOME menu / launcher
  *     stick   = analog                  dpad | mouse | analog | off   (empty = the player's default)
- *     mouse   = auto                    virtual mouse at start: auto | on | off (LÖVE, AGS)
+ *     mouse   = auto                    virtual mouse at start: auto | on | off (LÖVE, AGS, GameMaker)
  *     CROSS   = pad:a key:space ~key:return
  *     mouse.CROSS = mouse:1             ADDED to CROSS while the virtual mouse is on
  * An input's value is up to PCTL_MAX_ACTS space-separated actions "kind:arg"; "~" in front = held only (LÖVE:

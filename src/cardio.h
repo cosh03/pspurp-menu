@@ -20,6 +20,7 @@ int  cardio_mem_ok(void);
 unsigned cardio_user_free_kb(void);
 unsigned cardio_kernel_free_kb(void);
 extern volatile unsigned cardio_refused_mem, cardio_refused_busy, cardio_takeovers;
+extern volatile int cardio_taker;   /* SceUID of the thread that took the lock over last */
 
 int  pspurpCardLock(int ms);
 void pspurpCardUnlock(void);

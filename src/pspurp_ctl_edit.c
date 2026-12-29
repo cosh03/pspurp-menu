@@ -127,9 +127,17 @@ static void sync_pl_sel(CtlEdit *e) {
 }
 
 /* ------------------------------------------------------------------ keys the game polled that no button sends */
-static int sends(const pspurp_controls *c, const char *kind, const char *arg) {
+int ce_value_is_base(const CtlEdit *e, int k) {
+	return k >= 0 && k < PCTL_N && !e->c->act[k][0] && e->has_base && e->basec.act[k][0];
+}
+
+const char *ce_value(const CtlEdit *e, int k) {
+	return ce_value_is_base(e, k) ? e->basec.act[k] : e->c->act[k];
+}
+
+static int sends(const CtlEdit *e, const char *kind, const char *arg) {
 	for (int i = 0; i < PCTL_N; i++)
-		if (pspurp_action_has(c->act[i], kind, arg) || pspurp_action_has(c->mouse_act[i], kind, arg)) return 1;
+		if (pspurp_action_has(ce_value(e, i), kind, arg) || pspurp_action_has(e->c->mouse_act[i], kind, arg)) return 1;
 	return 0;
 }
 
@@ -141,10 +149,10 @@ static void raw_act(const char *raw, char *act, int len) {
 	else cat(act, cat(act, 0, len, "key:"), len, raw);
 }
 
-static int sends_act(const pspurp_controls *c, const char *act) {
+static int sends_act(const CtlEdit *e, const char *act) {
 	pspurp_action a;
 	if (!pspurp_action_next(&act, &a)) return 0;
-	return sends(c, a.kind, a.arg[0] ? a.arg : 0);
+	return sends(e, a.kind, a.arg[0] ? a.arg : 0);
 }
 
 static void compute_seen(CtlEdit *e) {
@@ -152,7 +160,7 @@ static void compute_seen(CtlEdit *e) {
 	for (int k = 0; k < e->n_seen_raw && e->n_seen < CE_MAX_SEEN; k++) {
 		char act[40];
 		raw_act(e->seen_raw[k], act, sizeof act);
-		if (!sends_act(e->c, act)) e->seen[e->n_seen++] = k;
+		if (!sends_act(e, act)) e->seen[e->n_seen++] = k;
 	}
 }
 
@@ -216,6 +224,15 @@ int ce_set_auto(CtlEdit *e, const char *text) {
 	return 1;
 }
 
+int ce_set_base(CtlEdit *e, const char *text) {
+	pspurp_controls *b = &e->basec;
+	pspurp_controls_clear(b);
+	e->has_base = 0;
+	if (!text || pspurp_controls_parse(b, text, 0) <= 0) return 0;
+	for (int k = 0; k < PCTL_N; k++) if (b->act[k][0]) e->has_base = 1;
+	return e->has_base;
+}
+
 void ce_init(CtlEdit *e, pspurp_controls *c) {
 	e->c = c;
 	if (!e->engine[0]) pctl_copy(e->engine, c->engine, sizeof e->engine);
@@ -250,6 +267,12 @@ static void apply_preset(CtlEdit *e, const char *id) {
 }
 
 static const char *const stick_modes[] = { "dpad", "mouse", "analog", "off" };
+static const char *const stick_labels[] = { "D-pad", "Mouse", "Analog", "Off" };
+const char *ce_stick_label(const char *mode) {
+	if (!mode || !mode[0]) return "Default";
+	for (int i = 0; i < 4; i++) if (pctl_strieq(mode, stick_modes[i])) return stick_labels[i];
+	return mode;
+}
 static void cycle_stick(CtlEdit *e, int dir) {
 	int k = -1;
 	for (int i = 0; i < 4; i++) if (pctl_strieq(e->c->stick, stick_modes[i])) k = i;
@@ -278,7 +301,7 @@ static void save_preset(CtlEdit *e) {
 		if (!has_section(e->presets, id)) break;
 	}
 	cat_int(name, cat(name, 0, sizeof name, "My preset "), sizeof name, n);
-	if (e->presets_full) { pctl_copy(e->msg, "presets.cfg too big to add to", sizeof e->msg); return; }
+	if (e->presets_full) { pctl_copy(e->msg, "No room for more presets", sizeof e->msg); e->msg_err = 1; return; }
 	pspurp_controls *c = e->c;
 	char old_name[64];
 	pctl_copy(old_name, c->name, sizeof old_name);
@@ -289,7 +312,8 @@ static void save_preset(CtlEdit *e) {
 	int sep = pos > 0 && e->presets[pos - 1] != '\n' ? 2 : pos > 0 ? 1 : 0;
 	if (len < 0 || pos + sep + len >= CE_PRESETS_MAX - 1) {
 		pctl_copy(c->name, old_name, sizeof c->name);
-		pctl_copy(e->msg, "presets.cfg too big to add to", sizeof e->msg);
+		pctl_copy(e->msg, "No room for more presets", sizeof e->msg);
+		e->msg_err = 1;
 		return;
 	}
 	if (sep == 2) e->presets[pos++] = '\n';
@@ -369,7 +393,7 @@ static void open_pick(CtlEdit *e, int btn) {
 	for (int k = 0; k < n; k++) {
 		char act[64];
 		entry_act(e, k, act, sizeof act);
-		if (value_has(e->c->act[btn], act)) { e->list_sel = k; break; }
+		if (value_has(ce_value(e, btn), act)) { e->list_sel = k; break; }
 	}
 	e->list_scroll = e->list_sel > CE_LIST_VIS / 2 ? e->list_sel - CE_LIST_VIS / 2 : 0;
 }
@@ -401,7 +425,7 @@ int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *
 		char v[80];
 		*current = (row_buttons(e, e->game[e->g_sel].acts) >> t) & 1;
 		int pos = cat(out, cat(out, 0, len, pspurp_ctl_glyphs[t]), len, ": ");
-		const char *val = e->c->act[t], *p = val;
+		const char *val = ce_value(e, t), *p = val;
 		pspurp_action a;
 		int n = 0;
 		while (pspurp_action_next(&p, &a)) n++;
@@ -414,7 +438,7 @@ int ce_list_row(const CtlEdit *e, int k, char *out, int len, int *current, int *
 	}
 	char act[64];
 	entry_act(e, k, act, sizeof act);
-	*current = value_has(e->c->act[e->list_btn], act);
+	*current = value_has(ce_value(e, e->list_btn), act);
 	*tag = e->pick[k] <= CE_PICK_USED ? CE_TAG_USED : e->pick[k] <= CE_PICK_SEEN ? CE_TAG_SEEN : CE_TAG_NONE;
 	if (e->pick[k] == CE_PICK_NOTHING) pctl_copy(out, "Nothing", len);
 	else ce_action_text(e, act, out, len);
@@ -480,7 +504,7 @@ static unsigned row_buttons(const CtlEdit *e, const char *acts) {
 		pspurp_action a;
 		if (!pspurp_action_next(&s, &a)) continue;
 		for (int k = 0; k < PCTL_N; k++) {
-			if (pspurp_action_has(e->c->act[k], a.kind, a.arg[0] ? a.arg : 0)) m |= 1u << k;
+			if (pspurp_action_has(ce_value(e, k), a.kind, a.arg[0] ? a.arg : 0)) m |= 1u << k;
 			if (pspurp_action_has(e->c->mouse_act[k], a.kind, a.arg[0] ? a.arg : 0)) m |= 1u << (16 + k);
 		}
 	}
@@ -493,7 +517,7 @@ static int row_state(const CtlEdit *e, const char *acts) {
 	for (int i = 0; row_act(acts, i, b, sizeof b); i++) {
 		int d = dir_of(b, acts), slot = 1 << (d >= 0 ? d : 4);
 		need |= slot;
-		if (sends_act(e->c, b)) have |= slot;
+		if (sends_act(e, b)) have |= slot;
 	}
 	return have == need ? CE_GAME_OK : have ? CE_GAME_PARTIAL : CE_GAME_NONE;
 }
@@ -628,6 +652,8 @@ static void do_bind(CtlEdit *e, int target) {
 	if (target == CE_BIND_NONE) {
 		for (int i = 0; row_act(acts, i, b, sizeof b); i++)
 			for (int k = 0; k < PCTL_N; k++) {
+				if (ce_value_is_base(e, k) && value_has(e->basec.act[k], b))   /* off the game's own map: written out */
+					pctl_copy(e->c->act[k], e->basec.act[k], PCTL_ACT_LEN);
 				if (e->c->act[k][0]) value_remove(e->c->act[k], b);
 				if (e->c->mouse_act[k][0]) {
 					value_remove(e->c->mouse_act[k], b);
@@ -716,6 +742,7 @@ int ce_key(CtlEdit *e, unsigned pr) {
 	if (!pr) return CE_NONE;
 	if (e->list) return list_key(e, pr);
 	e->msg[0] = 0;
+	e->msg_err = 0;
 	if (pr & B_CIRCLE) return CE_BACK;
 	if (pr & B_SELECT) { e->view = e->view == CE_VIEW_GAME ? CE_VIEW_MAP : CE_VIEW_GAME; return CE_CHANGED; }
 	if (e->view == CE_VIEW_GAME) return game_key(e, pr);

@@ -50,6 +50,9 @@ typedef struct {
 	int has_actions_file;
 	pspurp_controls autoc;           /* games/<id>/controls-auto.cfg, filled from its preset */
 	int has_auto;
+	pspurp_controls basec;           /* games/<id>/controls-base.cfg: what a button controls.cfg leaves empty does
+	                                  * (Godot: the game's own map, the converter's psp_map; written by the app) */
+	int has_base;
 	char seen_raw[CE_SEEN_RAW][25];  /* games/<id>/controls-seen.txt: bare names are keys, else whole actions */
 	int n_seen_raw;
 	char used_raw[CE_MAX_USED][25];  /* games/<id>/controls-used.txt: actions the game reads (app detection) */
@@ -75,6 +78,7 @@ typedef struct {
 	int view, g_sel, g_scroll;       /* CE_VIEW_*, the game view's cursor */
 	int dirty_cfg, saved_preset, edits;
 	char msg[48];                    /* one-off footer message after an action */
+	int msg_err;                     /* msg is a refusal (error colour + sound) */
 	char out[CE_OUT_MAX];            /* text written at close */
 } CtlEdit;
 
@@ -88,6 +92,12 @@ void ce_set_rmp(CtlEdit *e, const char *text);
 /* parse games/<id>/controls-auto.cfg text into e->autoc (filled from its preset; call after e->engine and
  * e->presets are set); returns e->has_auto */
 int ce_set_auto(CtlEdit *e, const char *text);
+/* parse games/<id>/controls-base.cfg text into e->basec (before ce_init); returns e->has_base */
+int ce_set_base(CtlEdit *e, const char *text);
+/* what button k sends: controls.cfg's value, or, when that leaves it empty, controls-base.cfg's ("" = neither) */
+const char *ce_value(const CtlEdit *e, int k);
+/* 1 when button k's value comes from controls-base.cfg (the game's own map) */
+int ce_value_is_base(const CtlEdit *e, int k);
 /* games/<id>/controls-game.txt (call before ce_init) */
 void ce_set_game(CtlEdit *e, const char *text);
 /* game view row k: its name ("Arrow keys"), the game's word ("jump", "" unknown), the buttons sending it now
@@ -107,5 +117,7 @@ void ce_seen_text(const CtlEdit *e, int k, char *out, int len);
 void ce_action_text(const CtlEdit *e, const char *act, char *out, int len);
 /* RetroArch remap text for the mapping (the PC app's rmp_text, byte for byte); returns the length */
 int ce_rmp_text(const pspurp_controls *c, char *out, int len);
+/* display label of a stick mode ("dpad" -> "D-pad", "" -> "Default"; unknown values as written) */
+const char *ce_stick_label(const char *mode);
 
 #endif

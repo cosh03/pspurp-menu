@@ -35,6 +35,11 @@
 #include "pspurp_controls.h"
 #include "pspurp_journal.h"
 #include "cardio.h"
+#include "powerquiet.h"
+#include "devtxt.h"
+#include "xmem.h"
+#include "xmemcfg.h"
+static char xm_note[200], xm_rep[300];   /* extra RAM decision / result (xm_boot, xm_on_start), logged by main_thread */
 
 PSP_MODULE_INFO("pspurp_menu", PSP_MODULE_KERNEL, 1, 0);
 
@@ -164,11 +169,16 @@ static void log_flush_x(int force) {
 	}
 	if (!log_lock()) return;
 	if (!log_started) {   /* keep the previous run (the in-game log survives the launcher's boot after a return / freeze) */
-		char prev[72];
+		/* and the one before: a freeze in the launcher is followed by two boots (the owner's start + the developer-mode
+		 * restart), which rotated the frozen run away (Slim 2026-12-10 21:56) */
+		char prev[72], prev2[72];
 		scpy(prev, log_path);
 		prev[slen(prev) - 4] = 0;
+		scpy(prev2, prev);
 		scat(prev, ".prev.log");
-		sceIoRemove(prev);
+		scat(prev2, ".prev2.log");
+		sceIoRemove(prev2);
+		sceIoRename(prev, prev2);
 		sceIoRename(log_path, prev);
 	}
 	int fl = PSP_O_WRONLY | PSP_O_CREAT | (log_started ? PSP_O_APPEND : PSP_O_TRUNC);
@@ -456,6 +466,7 @@ static void wait_release(u32 mask, unsigned max_ms) {
 /* ---- power callback (runs in the main thread during its *CB waits) --------------------------------------- */
 
 static volatile int power_suspending, power_resumed;
+static volatile int power_slept;   /* a SUSPENDING / STANDBY event came since the quiet began (not just the switch) */
 
 /* runs in our main thread while it waits with *CB; sets flags. Its only I/O, in games (the launcher logs its
  * own): menu.log gets "power: suspending" when a sleep starts and "power: resumed" at resume complete, written
@@ -548,6 +559,8 @@ static int power_cb(int unknown, int flags, void *arg) {
 	}
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
 		int first = !power_quiet;
+		if (first) power_slept = 0;
+		if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) power_slept = 1;
 		power_suspending = 1;
 		power_quiet = 1;
 		cardio_set_quiet(1);
@@ -572,6 +585,21 @@ static int power_cb(int unknown, int flags, void *arg) {
 		if (!in_launcher) { logs("power: resumed"); log_flush_x(1); }
 	}
 	return 0;
+}
+
+/* AEMU's atpro.prx (a "game" plugin, Slim) takes a power lock in its module_start at every game boot while the WLAN
+ * switch is on ("Disabled Power Button!", aemu atpro/main.c: no sleep during infrastructure play). So the POWER switch
+ * never slept in the launcher (Slim 2026-12-12: flags 800000A1, no SUSPENDING, scePowerRequestSuspend 0 and no sleep;
+ * the XMB, which has no game plugins, sleeps). The launcher runs no AEMU game and pspurp_wnet takes its own WiFi down
+ * for a sleep: release that lock there, once. Games keep it (LoadExec starts a new count). scePowerUnlock (user
+ * library, as atpro locked it) only counts down from > 0 (uOFW powerSwitch.c), so a missing lock costs nothing. */
+static void aemu_sleep_unlock(void) {
+	if (!in_launcher || vsh_mode || !linked((void *)sceKernelFindModuleByName) || !linked((void *)sctrlHENFindFunction)) return;
+	if (!sceKernelFindModuleByName("ATPRO")) return;
+	int (*unlock)(int) = (int (*)(int))sctrlHENFindFunction("scePower_Service", "scePower", 0xCA3D34C1);
+	char l[96] = "power: AEMU atpro's sleep lock released in the launcher: ";
+	scat_hex(l, unlock ? (u32)unlock(0) : 0xFFFFFFFFu);
+	logs(l);
 }
 
 static int pw_slot = -1;   /* our power callback slot, released at module stop */
@@ -819,7 +847,8 @@ static int json_str(const char *t, const char *key, char *out, int max) {
 
 static const char *engine_name(const char *system) {
 	static const char *map[][2] = { { "ags", "AGS" }, { "love", "LOVE" }, { "pico8", "PICO-8" },
-		{ "tic80", "TIC-80" }, { "bitsy", "Bitsy" }, { "rpgmaker", "EasyRPG" }, { "easyrpg", "EasyRPG" } };
+		{ "tic80", "TIC-80" }, { "bitsy", "Bitsy" }, { "rpgmaker", "EasyRPG" }, { "easyrpg", "EasyRPG" },
+		{ "godot", "Godot" }, { "gamemaker", "GameMaker" } };
 	for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
 		const char *a = map[i][0], *b = system;
 		while (*a && *a == *b) { a++; b++; }
@@ -858,10 +887,12 @@ static int sfo_title(const char *p, u32 off, char *out, int max) {
 	return 0;
 }
 
-/* our players (module names) -> the game is the launcher's last one (state.txt) */
+/* our players (module names) -> the game is the launcher's last one (state.txt). "PSPURP GODOT" = the shared Godot
+ * player (godot-psp gdrt); "GDRT" = gdrt EBOOTs built before that rename (per-game play folders); "GameMaker player"
+ * = gamemaker-psp, the shared one and those that ready-made games bring along */
 static int pspurp_player_running(void) {
 	static const char *names[] = { "PSPURP AGS", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "EasyRPG Player",
-		"TIC80", "RetroArch" };
+		"TIC80", "RetroArch", "PSPURP GODOT", "GDRT", "GameMaker player" };
 	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
 		if (module_loaded(names[i])) return 1;
 	return 0;
@@ -881,7 +912,9 @@ static void make_game_label(void) {
 			int n = sceIoRead(fd, t, sizeof t - 1);
 			sceIoClose(fd);
 			t[n > 0 ? n : 0] = 0;
-			json_str(t, "title", title, sizeof title);
+			/* title_ascii: the PC app's ASCII form of a title with other characters (the 8x8 font is ASCII) */
+			json_str(t, "title_ascii", title, sizeof title);
+			if (!title[0]) json_str(t, "title", title, sizeof title);
 			json_str(t, "system", sys, sizeof sys);
 			scpy(game_sys, sys);
 		}
@@ -921,7 +954,7 @@ static pspurp_controls ctl;
 
 /* pspurp.json system -> controls engine id (gba / gb / gbc / nes ... run in RetroArch) */
 static const char *controls_engine(const char *sys) {
-	static const char *ours[] = { "love", "pico8", "tic80", "ags", "easyrpg", "rpgmaker", "bitsy" };
+	static const char *ours[] = { "love", "pico8", "tic80", "ags", "easyrpg", "rpgmaker", "bitsy", "godot", "gamemaker" };
 	for (unsigned i = 0; i < sizeof ours / sizeof ours[0]; i++)
 		if (pctl_strieq(sys, ours[i])) return ours[i];
 	return "retro";
@@ -976,6 +1009,9 @@ static void load_editor(void) {
 	scat(p, "/controls-auto.cfg");
 	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_auto(ce, ce->out);
 	scpy(p, game_dir);
+	scat(p, "/controls-base.cfg");
+	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_base(ce, ce->out);
+	scpy(p, game_dir);
 	scat(p, "/controls-seen.txt");
 	if (read_into(p, ce->out, CE_OUT_MAX) > 0) ce_set_seen(ce, ce->out);
 	scpy(p, game_dir);
@@ -1000,6 +1036,8 @@ static void load_editor(void) {
 	scat_int(line, ce->npl);
 	scat(line, " presets, auto ");
 	scat_int(line, ce->has_auto);
+	scat(line, ", base ");
+	scat_int(line, ce->has_base);
 	scat(line, ", seen ");
 	scat_int(line, ce->n_seen);
 	scat(line, ", used ");
@@ -1079,7 +1117,26 @@ static void copy_game_frame(void) {
 
 /* ---- the menu -------------------------------------------------------------------------------------- */
 
-enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM, ACT_BUSY };
+enum { ACT_FAIL, ACT_RESUME, ACT_SCREEN, ACT_BACK, ACT_SLEEP, ACT_SYSTEM, ACT_BUSY, ACT_FOREIGN_EXIT };
+
+/* Another plugin's own in-game menu that quits on a held START: AEMU's atpro.prx ("ATPRO") toggles its HUD on
+ * every HOME press, so it opens together with ours, and START held 3 s there calls sceKernelExitVSHVSH. With our
+ * menu still open at that moment (launcher / game paused, our priority 0 frame up, input masked, the card lock and
+ * the WiFi link held) the Slim went black, froze and powered off (owner, ARK-5, 2026-12-10 and 12-11, 3 of 3);
+ * with ours closed first (System menu item) the same exit worked. So: START held FOREIGN_EXIT_MS while such a
+ * plugin is loaded closes our menu (and, over the launcher, stops the WiFi link as for the system HOME dialog)
+ * before its exit fires. */
+#define FOREIGN_EXIT_MS 1500
+static const char *const foreign_exit_mods[] = { "ATPRO" };
+static int foreign_exit_loaded(void) {
+	for (unsigned i = 0; i < sizeof foreign_exit_mods / sizeof foreign_exit_mods[0]; i++)
+		if (module_loaded(foreign_exit_mods[i])) return 1;
+	return 0;
+}
+/* set by module_reboot_phase (any LoadExec, whoever started it): the menu closes, the main thread parks */
+static volatile int rebooting;
+static SceUID main_thid = -1;
+static volatile int main_parked;
 
 #define CE_BYTES ((sizeof(CtlEdit) + 63) & ~63u)
 static SceUID ov_block = -1;
@@ -1268,14 +1325,25 @@ sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);   /* for t
 	}
 #endif
 	int frames = 0;
+	int foreign = foreign_exit_loaded();
+	unsigned t_start_held = 0;
 	while (!act) {
 		if (linked((void *)sceDisplayWaitVblankStartCB)) sceDisplayWaitVblankStartCB();
 		else sceDisplayWaitVblankStart();
 		heartbeat = now_ms();
 		if (power_suspending) { act = ACT_RESUME; logs("menu: system is suspending, closing"); break; }
 		if (rescued) { act = ACT_RESUME; logs("menu: watchdog rescued, closing"); break; }
+		if (rebooting) { act = ACT_FOREIGN_EXIT; logs("menu: LoadExec under way, closing"); break; }
 		u32 b = pad_now(), pr = b & ~last;
 		unsigned t = now_ms();
+		if (foreign && (b & PSP_CTRL_START)) {
+			if (!t_start_held) t_start_held = t | 1;
+			else if (t - t_start_held >= FOREIGN_EXIT_MS) {
+				act = ACT_FOREIGN_EXIT;
+				logs("menu: START held 1.5 s with a hold-START exit plugin (ATPRO) loaded -> closing before its exit");
+				break;
+			}
+		} else t_start_held = 0;
 		int dirty = 0;
 		/* still ours on top? (log + put it back if anything replaced it) */
 		if (++frames % 30 == 0 && linked((void *)sceDisplay_driver_5B5AEFAD)) {
@@ -1483,7 +1551,8 @@ static int watchdog_thread(SceSize args, void *argp) {
 /* players with their own clean way back to the launcher on L + R + Start (saves written, audio and the Media Engine
  * decoders stopped, then their LoadExec of the launcher). EasyRPG and RetroArch have no such combo. */
 static int clean_quit_player(void) {
-	static const char *names[] = { "PSPURPRenPy", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "TIC80", "PSPURP AGS" };
+	static const char *names[] = { "PSPURPRenPy", "PSPURP LOVE", "Balatro", "FAKE08", "BitsyPSP", "TIC80", "PSPURP AGS",
+		"PSPURP GODOT", "GDRT", "GameMaker player" };
 	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
 		if (module_loaded(names[i])) return 1;
 	return 0;
@@ -1493,6 +1562,7 @@ static int clean_quit_player(void) {
 
 static void back_to_pspurp(void);
 static const char *back_tag = "pspurp-return=menu";   /* argv[1] for the launcher */
+static const char *back_extra;   /* argv[2] for the launcher when set (the crash path: "pspurp-crash=<what, where>") */
 static volatile int exit_busy;   /* the exit hook below is already going back to the launcher */
 /* "Back to PSPURP" with the game running again (finish(1) resumed it): a LoadExec from here while the game's
  * threads are mid-call (the Ren'Py player's sceMp3 / sceMpeg decoder threads) froze the PSP (HW 2026-12-04). Our
@@ -1503,7 +1573,7 @@ static void quit_game_then_back(void) {
 	if (!has_launcher || !exists(launcher) || !clean_quit_player()) { back_to_pspurp(); return; }
 	const u32 combo = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
 	logs("back: asking the game to quit (L+R+Start)");
-	log_flush();
+	log_flush_x(1);   /* lines right before a LoadExec: the 2 s batching would drop them */
 	sceCtrlSetButtonIntercept(combo, SCE_CTRL_MASK_APPLY_BUTTONS);
 	unsigned t0 = now_ms();
 	while ((int)(now_ms() - t0) < QUIT_WAIT_MS && !exit_busy) sceKernelDelayThreadCB(50000);
@@ -1514,16 +1584,49 @@ static void quit_game_then_back(void) {
 	back_to_pspurp();
 }
 
+/* pspurp_wnet.prx (user module "PSPURPWNet", the WiFi link; pspurp-link WIFI.md) must be down before any
+ * LoadExec / exit: one left running hung or powered off the Slim (2026-12-10 18:15, 21:55). Its module_stop answers
+ * 1 (busy) until its threads have left the net modules: ask again every 100 ms, <= 3 s. Same as pspurp_boot. */
+static void wnet_stop(const char *why) {
+	if (!linked((void *)sceKernelFindModuleByName) || !linked((void *)sceKernelStopModule)) return;
+	SceModule *m = sceKernelFindModuleByName("PSPURPWNet");
+	if (!m) return;
+	SceUID id = m->modid;
+	char line[96] = "wnet: stopping before ";
+	scat(line, why);
+	for (int t = 0; t < 30; t++) {
+		int st = 0, r = sceKernelStopModule(id, 0, NULL, &st, NULL);
+		if (r >= 0 && st == 0) {
+			if (linked((void *)sceKernelUnloadModule)) sceKernelUnloadModule(id);
+			scat(line, ": stopped after ");
+			scat_int(line, t * 100);
+			scat(line, " ms");
+			logs(line);
+			log_flush_x(1);
+			return;
+		}
+		sceKernelDelayThread(100000);
+	}
+	scat(line, ": still busy after 3 s");
+	logs(line);
+	log_flush_x(1);
+}
+
 static void back_to_pspurp(void) {
 	cfg_save();
+	wnet_stop("the LoadExec / exit");
 	if (has_launcher && exists(launcher)) {
-		static char args[256];
+		static char args[512];
 		int n = 0;
 		for (int i = 0; launcher[i]; i++) args[n++] = launcher[i];
 		args[n++] = 0;
 		const char *tag = back_tag;
 		for (int i = 0; tag[i]; i++) args[n++] = tag[i];
 		args[n++] = 0;
+		if (back_extra) {   /* bounded: launcher <= 176 + tag ~24, extra cut at 250 */
+			for (int i = 0; back_extra[i] && i < 250; i++) args[n++] = back_extra[i];
+			args[n++] = 0;
+		}
 		struct SceKernelLoadExecVSHParam p;
 		mzero(&p, sizeof p);
 		p.size = sizeof p;
@@ -1533,7 +1636,7 @@ static void back_to_pspurp(void) {
 		int ef = lower(launcher[0]) == 'e';
 		int r = -1;
 		logs(ef ? "back: LoadExecVSH ef0 launcher" : "back: LoadExecVSH ms0 launcher");
-		log_flush();
+		log_flush_x(1);
 		if (linked((void *)sctrlKernelLoadExecVSHWithApitype))
 			r = sctrlKernelLoadExecVSHWithApitype(ef ? PSP_INIT_APITYPE_EF2 : PSP_INIT_APITYPE_MS2, launcher, &p);
 		else if (!ef && linked((void *)sceKernelLoadExecVSHMs2))
@@ -1544,7 +1647,7 @@ static void back_to_pspurp(void) {
 	} else {
 		logs("back: no launcher -> XMB");
 	}
-	log_flush();
+	log_flush_x(1);
 	sceKernelExitVSHVSH(NULL);
 }
 
@@ -1592,6 +1695,10 @@ static void h_dialog_begin(void) {
 	h_evidence = 0;
 	sceKernelDelayThread(50000);
 	log_layers("handover: HOME pressed,");
+	/* the dialog's Quit ends the launcher without its exit callback or exit code (HW Slim 2026-12-10: no exit line,
+	 * forced flush or not, in 3 quits) and a WiFi link still running then powered the PSP off: stop it now. The
+	 * launcher sees the module gone and starts it again 60 s later if the dialog was cancelled. */
+	if (in_launcher) wnet_stop("the system HOME dialog");
 }
 
 static void handover_start(const char *why) {
@@ -1629,6 +1736,7 @@ static void handover_end(const char *why) {
 	scat(line, why);
 	scat(line, " -> popup off, HOME is ours again");
 	logs(line);
+	log_flush_x(1);   /* the dialog's Quit ends the process right after: the 2 s batching lost these lines */
 }
 
 /* returns 1 while HOME belongs to the system */
@@ -1709,7 +1817,7 @@ static void dev_psplink(void) {
 		int n = fd >= 0 ? sceIoRead(fd, t, sizeof t - 1) : 0;
 		if (fd >= 0) sceIoClose(fd);
 		t[n > 0 ? n : 0] = 0;
-		dev_ours = !ci_contains(t, "link=psplink");   /* pspurp-link unless the old PSPLink is asked for */
+		dev_ours = !devtxt_wants_psplink(t);   /* pspurp-link unless a link=psplink line asks for the old PSPLink */
 	}
 	dev_link_owner = dev;
 	if (ci_contains(boot_file, home_of("/EBOOT.PBP")) || ci_contains(boot_file, "/PSPLINK/") || ci_contains(boot_file, "/PSPURPLINK/")) {
@@ -1919,7 +2027,7 @@ static int exit_redirect(const char *what) {
 	if (in_launcher || !has_launcher || hstate == H_DIALOG || exit_busy++) return 0;
 	u32 k1 = pspSdkSetK1(0);
 	logs(what);
-	log_flush();
+	log_flush_x(1);
 	SceUID th = sceKernelCreateThread("PspurpMenuExit", exit_back_thread, 0x10, 0x4000, 0, NULL);
 	if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) { pspSdkSetK1(k1); return 0; }
 	for (;;) sceKernelSleepThread();   /* the LoadExec reboots the kernel */
@@ -1943,16 +2051,276 @@ static void exit_hook_install(void) {
 	logs(exit_orig ? (exit_status_orig ? "exit hook: on (ExitGame, ExitGameWithStatus)" : "exit hook: on (ExitGame)") : "exit hook: ExitGame not found");
 }
 
+/* ---- timed return (PC smoke runs; over WiFi the link stops while a game runs) --------------------------
+ * <root>/PSP/PSPURP/return-after.txt "secs=N" (psplink-host launch.sh --back N writes it just before a remote
+ * launch): the game started next goes back to the launcher after N s the "Back to PSPURP" way (our players are
+ * asked to quit cleanly first). Read and deleted at the game's start; a file older than TIMED_MAX_AGE_S (a
+ * launch that never happened) is ignored, the launcher itself leaves it alone (written while it runs). */
+#define TIMED_MAX_AGE_S 300
+static unsigned timed_ms;   /* 0 = off, else go back once now_ms() reaches it */
+static unsigned dt_secs(const ScePspDateTime *t) {   /* ordering + differences within a month (else: "stale") */
+	return ((((unsigned)(t->year % 100) * 12 + t->month) * 31 + t->day) * 24 + t->hour) * 3600 + t->minute * 60 + t->second;
+}
+static void timed_return_load(void) {
+	if (in_launcher || !has_launcher) return;
+	char p[48];
+	scpy(p, root);
+	scat(p, "/PSP/PSPURP/return-after.txt");
+	SceIoStat st;
+	mzero(&st, sizeof st);
+	if (sceIoGetstat(p, &st) < 0) return;
+	char t[64];
+	int n = -1;
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd >= 0) { n = sceIoRead(fd, t, sizeof t - 1); sceIoClose(fd); }
+	sceIoRemove(p);
+	t[n > 0 ? n : 0] = 0;
+	int secs = cfg_get_int(t, "secs", -1);
+	char line[96] = "timed return: ";
+	ScePspDateTime now;
+	mzero(&now, sizeof now);
+	if (linked((void *)sceRtcGetCurrentClockLocalTime) && sceRtcGetCurrentClockLocalTime(&now) >= 0) {
+		unsigned a = dt_secs(&now), m = dt_secs(&st.sce_st_mtime);
+		if (a < m || a - m > TIMED_MAX_AGE_S) {
+			scat(line, "stale return-after.txt ignored, age ");
+			scat_int(line, a < m ? -1 : (int)(a - m));
+			logs(line);
+			return;
+		}
+	}
+	if (secs < 5 || secs > 3600) { scat(line, "bad secs= ignored: "); scat_int(line, secs); logs(line); return; }
+	timed_ms = now_ms() + (unsigned)secs * 1000;
+	if (!timed_ms) timed_ms = 1;
+	scat(line, "back to PSPURP in ");
+	scat_int(line, secs);
+	scat(line, " s (PC request)");
+	logs(line);
+}
+/* main loop: time up and no HOME dialog / exit under way -> back; never returns once it fires */
+static void timed_return_tick(void) {
+	if (!timed_ms || (int)(now_ms() - timed_ms) < 0 || hstate != H_OFF || exit_busy) return;
+	timed_ms = 0;
+	logs("timed return: time is up -> back to PSPURP");
+	log_flush_x(1);
+	back_tag = "pspurp-return=timed";
+	quit_game_then_back();
+}
+
+/* ---- a game crash goes back to the launcher (owner 2026-12-10) -----------------------------------------
+ * An unhandled CPU exception (bad address, unaligned access, break, ...) froze the PSP: the system's last
+ * default exception handler spins with interrupts off, and the owner held the power switch and came back in
+ * the XMB. We register a default exception handler in module_start, before the game, its players' own crash
+ * handlers (AGS exception.prx: logs, then its own return to the launcher), pspurp-link (crash=1) or PSPLink
+ * load: those are registered later, so they come first in the system's chain and keep the crash for themselves.
+ * Ours gets what nobody else handles. PSPLink's exception_asm.S (as in pspurp-link) saves the registers, puts
+ * the faulting thread in kernel mode and calls psplinkTrap() on it: we log the crash (menu.log: cause, EPC,
+ * module + offset, ra, BadVAddr, thread) and LoadExec the launcher (pspurp-return=crash) from a kernel thread
+ * of our own, like the exit hook; the faulting thread stays asleep. In the launcher itself, without a launcher
+ * on the card or with an exit already under way the thread is only halted (the rest keeps running: HOME works). */
+typedef struct {
+	unsigned frame[6];
+	unsigned r[32];
+	unsigned status, lo, hi, badvaddr, cause, epc;
+	float fpr[32];
+	unsigned fsr, fir, frame_ptr, unused;
+	unsigned cop0[15];
+	unsigned prid, type;
+	int pad;
+	float vfpu[128];
+} CrashRegs;   /* PSPLink PsplinkRegBlock: the layout exception_asm.S writes */
+struct PsplinkContext {
+	int valid;
+	struct PsplinkContext *pNext;
+	CrashRegs regs;
+	SceUID thid;
+	unsigned drcntl;
+	int cont, error;
+};
+#define CRASH_NCTX 4
+struct PsplinkContext g_psplinkContext[CRASH_NCTX] __attribute__((aligned(16)));   /* exception_asm.S's slots */
+void psplinkDefaultExHandler(void);
+int sceKernelRegisterDefaultExceptionHandler(void *func);
+int sceKernelReleaseDefaultExceptionHandler(void *func);
+int sceKernelIsIntrContext(void);
+static int crash_registered;
+static volatile int paths_ready;   /* main_thread found the launcher (has_launcher / in_launcher are valid) */
+static volatile struct { SceUID thid; unsigned cause, epc, ra, badvaddr, sp; const char *by; } crash_info;
+static volatile int crash_count;
+static const char *const crash_cause[16] = { "Interrupt", "TLB modification", "TLB load/inst fetch", "TLB store",
+	"Address load/inst fetch", "Address store", "Bus error (instr)", "Bus error (data)", "Syscall", "Breakpoint",
+	"Reserved instruction", "Coprocessor unusable", "Arithmetic overflow", "Unknown 13", "Unknown 14", "FPU exception" };
+static void crash_where(char *line, const char *tag, unsigned a) {
+	scat(line, tag);
+	scat_hex(line, a);
+	SceModule *m = linked((void *)sceKernelFindModuleByAddress) ? sceKernelFindModuleByAddress(a) : NULL;
+	if (m && a >= m->text_addr) {
+		char n[28];
+		int i = 0;
+		while (i < 27 && m->modname[i]) { n[i] = m->modname[i]; i++; }
+		n[i] = 0;
+		scat(line, " (");
+		scat(line, n);
+		scat(line, "+");
+		scat_hex(line, a - m->text_addr);
+		scat(line, ")");
+	}
+}
+/* <root>/PSP/PSPURP/crash.log: the crash lines again, appended, never rotated (menu.log keeps 3 boots, and dev
+ * mode boots the launcher more than once after a return: the crashed run's menu.log was gone by then). One
+ * "== <date> <game>" header per crash; over CRASH_LOG_MAX the file starts over. Written right before the LoadExec. */
+#define CRASH_LOG_MAX 32768
+static char crash_rec[1024];
+static int crash_rec_n;
+/* argv[2] for the launcher ("pspurp-crash=" + the first two crash lines): its launcher.log gets the crash even
+ * when the menu could not write (a game holding nearly all user memory is under the card-write floor: cardio.c) */
+static char crash_arg[252];
+static void crash_arg_add(const char *s) {
+	int n = slen(crash_arg);
+	while (*s && n < (int)sizeof crash_arg - 1) crash_arg[n++] = *s++;
+	crash_arg[n] = 0;
+}
+static void crash_line(const char *l) {
+	logs(l);
+	int n = slen(l);
+	if (crash_rec_n + n + 2 < (int)sizeof crash_rec) {
+		for (int i = 0; i < n; i++) crash_rec[crash_rec_n++] = l[i];
+		crash_rec[crash_rec_n++] = '\n';
+		crash_rec[crash_rec_n] = 0;
+	}
+}
+static void crash_log_write(void) {
+	if (!log_path[0] || !crash_rec_n) return;
+	char p[72];
+	scpy(p, log_path);
+	p[slen(p) - 8] = 0;   /* ".../menu.log" -> ".../" */
+	scat(p, "crash.log");
+	SceIoStat st;
+	mzero(&st, sizeof st);
+	int big = sceIoGetstat(p, &st) >= 0 && st.st_size > CRASH_LOG_MAX;
+	SceUID fd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | (big ? PSP_O_TRUNC : PSP_O_APPEND), 0777);
+	if (fd < 0) return;
+	char h[PSPURP_HOME_MAX + 120] = "== ";
+	ScePspDateTime t;
+	mzero(&t, sizeof t);
+	if (linked((void *)sceRtcGetCurrentClockLocalTime) && sceRtcGetCurrentClockLocalTime(&t) >= 0) {
+		const int v[6] = { t.year, t.month, t.day, t.hour, t.minute, t.second };
+		const char *sep[6] = { "", "-", "-", " ", ":", ":" };
+		for (int i = 0; i < 6; i++) {
+			scat(h, sep[i]);
+			if (v[i] < 10) scat(h, "0");
+			scat_int(h, v[i]);
+		}
+	}
+	scat(h, " game ");
+	scat(h, game_dir[0] ? game_dir : boot_file[0] ? boot_file : "?");
+	scat(h, "\n");
+	sceIoWrite(fd, h, slen(h));
+	sceIoWrite(fd, crash_rec, crash_rec_n);
+	sceIoClose(fd);
+}
+static int crash_thread(SceSize a, void *p) {
+	(void)a; (void)p;
+	/* a crash in the game's first 1.5 s: main_thread is still finding the launcher */
+	for (int i = 0; i < 100 && !paths_ready; i++) sceKernelDelayThread(50000);
+	unsigned code = (crash_info.cause >> 2) & 31;
+	char line[200] = "crash: ";
+	scat(line, code < 16 ? crash_cause[code] : "Unknown");
+	SceKernelThreadInfo ti;
+	mzero(&ti, sizeof ti);
+	ti.size = sizeof ti;
+	if (sceKernelReferThreadStatus(crash_info.thid, &ti) >= 0) { scat(line, " in thread "); ti.name[31] = 0; scat(line, ti.name); }
+	scat(line, " (caught by ");
+	scat(line, crash_info.by);
+	scat(line, ")");
+	crash_line(line);
+	scpy(crash_arg, "pspurp-crash=");
+	crash_arg_add(line + 7);   /* after "crash: " */
+	scpy(line, "crash:");
+	crash_where(line, " epc ", crash_info.epc);
+	crash_where(line, " ra ", crash_info.ra);
+	scat(line, " badvaddr ");
+	scat_hex(line, crash_info.badvaddr);
+	scat(line, " sp ");
+	scat_hex(line, crash_info.sp);
+	crash_line(line);
+	crash_arg_add(";");
+	crash_arg_add(line + 6);   /* after "crash:" (starts with " epc ") */
+	if (!paths_ready || in_launcher || !has_launcher || !exists(launcher) || exit_busy++) {
+		crash_line(in_launcher ? "crash: in the launcher -> thread halted" : exit_busy > 1 ? "crash: already leaving -> thread halted"
+		                                                                   : "crash: no launcher -> thread halted");
+		log_flush_x(1);
+		crash_log_write();
+		return 0;
+	}
+	crash_line("crash: -> launcher");
+	log_flush_x(1);
+	crash_log_write();
+	back_tag = "pspurp-return=crash";
+	back_extra = crash_arg;
+	back_to_pspurp();   /* LoadExec; if it fails: sceKernelExitVSHVSH */
+	return 0;
+}
+/* runs on the faulting thread, kernel mode (exception_asm.S); never returns: the thread stays asleep */
+struct PsplinkContext *psplinkTrap(struct PsplinkContext *ctx) {
+	if (sceKernelIsIntrContext()) for (;;) {}   /* as PSPLink: nothing can be done from an interrupt */
+	ctx->thid = sceKernelGetThreadId();
+	asm volatile("mfc0 $v0, $12\n ori $v0, $v0, 1\n mtc0 $v0, $12\n nop\n" ::: "v0");   /* interrupts on */
+	if (crash_count++ == 0) {   /* the first crash decides; later ones (other threads) only sleep */
+		CrashRegs *r = &ctx->regs;
+		crash_info.thid = ctx->thid;
+		crash_info.cause = r->cause;
+		crash_info.epc = r->epc;
+		crash_info.ra = r->r[31];
+		crash_info.badvaddr = r->badvaddr;
+		crash_info.sp = r->r[29];
+		crash_info.by = "pspurp_menu";
+		SceUID th = sceKernelCreateThread("PspurpMenuCrash", crash_thread, 0x10, 0x4000, 0, NULL);
+		if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	}
+	for (;;) sceKernelSleepThread();
+	return ctx;
+}
+/* export (library PspurpCrash): a crash handler registered after ours (pspurp-link crash=1 in developer mode: it
+ * comes first in the system's chain and halts the thread) hands the crash on once it has reported it, so the PSP
+ * still goes back to the launcher the menu's way. r = thid, cause, epc, ra, badvaddr, sp; by = the caller's name.
+ * Returns 0: taken (menu.log + launcher, or a halt in the launcher / without one), 1: a crash is already being
+ * handled, <0: bad arguments. Runs on the caller's thread (not the faulting one, no interrupt context). */
+int pspurpCrashReturn(const unsigned *r, int n, const char *by) {
+	if (!r || n < 6 || sceKernelIsIntrContext()) return -1;
+	int intr = sceKernelCpuSuspendIntr();
+	int first = crash_count++ == 0;
+	sceKernelCpuResumeIntr(intr);
+	if (!first) return 1;
+	crash_info.thid = (SceUID)r[0];
+	crash_info.cause = r[1];
+	crash_info.epc = r[2];
+	crash_info.ra = r[3];
+	crash_info.badvaddr = r[4];
+	crash_info.sp = r[5];
+	crash_info.by = by && by[0] ? by : "?";
+	SceUID th = sceKernelCreateThread("PspurpMenuCrash", crash_thread, 0x10, 0x4000, 0, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	return 0;
+}
+static void crash_hook_install(void) {
+	mzero(g_psplinkContext, sizeof g_psplinkContext);
+	for (int i = 0; i < CRASH_NCTX - 1; i++) g_psplinkContext[i].pNext = &g_psplinkContext[i + 1];
+	crash_registered = sceKernelRegisterDefaultExceptionHandler((void *)psplinkDefaultExHandler) >= 0;
+}
+
 static int main_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
+	main_thid = sceKernelGetThreadId();
 	sceKernelDelayThread(1500000);
 	find_paths();
+	paths_ready = 1;
 	find_game_dir();   /* before the link: it gets the game's folder as busy= */
 	dev_psplink();
 	link_prepare();
 	model_range();
 	cfg_load();
 	power_cb_register();
+	aemu_sleep_unlock();
 	devpower_check();
 
 	char line[200] = "PSPURP menu " VERSION " model ";
@@ -1960,6 +2328,18 @@ static int main_thread(SceSize args, void *argp) {
 	scat(line, " file ");
 	scat(line, boot_file);
 	logs(line);
+	if (xm_note[0] || xm_rep[0]) {
+		static char xl[200];
+		scpy(xl, "xmem: ");
+		if (slen(xm_note) < 120) scat(xl, xm_note);
+		if (xm_rep[0]) {
+			scat(xl, " | ");
+			int n = slen(xl), i = 0;
+			while (xm_rep[i] && n < (int)sizeof xl - 1) xl[n++] = xm_rep[i++];
+			xl[n] = 0;
+		}
+		logs(xl);
+	}
 	scpy(line, "root ");
 	scat(line, root);
 	scat(line, has_launcher ? " launcher yes" : " launcher no");
@@ -1978,6 +2358,9 @@ static int main_thread(SceSize args, void *argp) {
 		logs(hl);
 	}
 	exit_hook_install();
+	timed_return_load();
+	logs(!crash_registered ? "crash hook: not registered" : in_launcher || !has_launcher ? "crash hook: on (halt only)"
+	                                                                                    : "crash hook: on (-> launcher)");
 
 	/* everything HOME handling needs; if one is missing we leave HOME to the system */
 	void *need[] = { (void *)sceImposeSetHomePopup, (void *)sceImposeGetHomePopup,
@@ -2027,6 +2410,7 @@ static int main_thread(SceSize args, void *argp) {
 
 	for (;;) {
 		sceKernelDelayThreadCB(20000);   /* CB: lets power_cb run */
+		if (rebooting) { main_parked = 1; for (;;) sceKernelSleepThread(); }   /* LoadExec: nothing of ours runs into it */
 		/* quiet ends 1 s after resume, or 60 s after it began if the suspend never happened */
 		static unsigned t_quiet_start;
 		if (power_quiet && !t_quiet_start) t_quiet_start = now_ms();
@@ -2043,11 +2427,18 @@ static int main_thread(SceSize args, void *argp) {
 		}
 		/* remote input (host0:) not until 3 s after a wake; it then still wants the link up 1.5 s */
 		pspurp_remote_pause(power_quiet || dev_usb_down || (tty_wake_t && (int)(now_ms() - tty_wake_t) < 3000));
-		if (power_quiet && t_quiet_start && now_ms() - t_quiet_start > 60000 && !power_suspending) {
+		/* no wake came: the suspend never happened (the system timer stands still in a real sleep). Only the switch
+		 * (no SUSPENDING / STANDBY): 12 s, like the launcher and pspurp-link (10 s); else 60 s. Before, the switch
+		 * set power_suspending too and this never fired: a POWER slide that did not sleep (Slim over WiFi, 2026-12-12)
+		 * kept the card lock until the next LoadExec and every link / launcher card write was refused. */
+		if (power_quiet && powerquiet_expired(now_ms(), t_quiet_start, power_slept, power_resumed, t_quiet_end)) {
+			int slept = power_slept;
 			power_quiet = 0;
+			power_suspending = 0;
 			cardio_set_quiet(0);
 			if (pw_card_held) { pw_card_held = 0; cardio_unlock(); }
-			logs("power: quiet timed out (no suspend happened)");
+			if (dev_mode && dev_link_owner && dev_usb_down) dev_usb_restart();
+			logs(slept ? "power: quiet timed out (no suspend happened)" : "power: switch without a sleep: card lock released");
 		}
 		{
 			static int last_flags;
@@ -2111,9 +2502,21 @@ static int main_thread(SceSize args, void *argp) {
 				scat_u(l, rm); scat(l, ", lock busy "); scat_u(l, rb); scat(l, ", lock taken over "); scat_u(l, tk);
 				scat(l, "; free user "); scat_u(l, cardio_user_free_kb()); scat(l, " KB, kernel "); scat_u(l, cardio_kernel_free_kb()); scat(l, " KB");
 				logs(l);
+				static unsigned tk_named;
+				if (tk != tk_named) {   /* who took it over (the holder had ended holding it: a thread killed in a write) */
+					tk_named = tk;
+					SceKernelThreadInfo ti;
+					mzero(&ti, sizeof ti);
+					ti.size = sizeof ti;
+					char t2[80] = "card: lock last taken over by thread ";
+					if (sceKernelReferThreadStatus(cardio_taker, &ti) >= 0) { ti.name[31] = 0; scat(t2, ti.name); }
+					else scat(t2, "(gone)");
+					logs(t2);
+				}
 			}
 		}
 		log_flush();
+		timed_return_tick();
 		if (!armed || home_disabled_for_good) continue;
 
 		if (hstate != H_OFF) {
@@ -2155,6 +2558,16 @@ static int main_thread(SceSize args, void *argp) {
 			sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
 			handover_start("menu failed");
 			log_flush();
+			continue;
+		}
+		if (act == ACT_FOREIGN_EXIT) {
+			/* START is still held for the other plugin's exit: no wait for the release. Over the launcher the WiFi
+			 * link goes down now, as for the system HOME dialog (the launcher restarts it 60 s later if no exit
+			 * came); not once the LoadExec runs (the module manager is held then; its own reboot hook stops it) */
+			finish(0);
+			if (in_launcher && !rebooting) wnet_stop("a plugin's hold-START exit");
+			log_flush_x(1);
+			if (rebooting) { main_parked = 1; for (;;) sceKernelSleepThread(); }
 			continue;
 		}
 		scpy(line, "action ");
@@ -2251,6 +2664,224 @@ static int vsh_thread(SceSize args, void *argp) {
 	return 0;
 }
 
+/* ---- extra RAM for homebrew (xmem.c, xmemcfg.h) ---------------------------------------------------------
+ * A homebrew game whose PARAM.SFO asks for the extended memory of a 64 MB PSP (MEMSIZE=1: all of it, 2: +16 MB)
+ * still gets the stock 24 MB user partition where the CFW's unlock does not take (PSP-2000, ARK-4 cIPL with
+ * ARK-4 / ARK-5, 2026-12-11: TIC-80 heap 19 MB there, 46+ MB on a Street with PRO). So: decided and done at
+ * module_start by xmem_grow (which leaves any unexpected layout alone), while p2 is still entirely free: by the
+ * first user-mode module start (sceKernelLibrary) its start thread's stack already sits at p2's top, and p2 can
+ * only grow by its free last segment (HW Slim 2026-12-11). The EBOOT is sceKernelInitFileName(): the launcher
+ * starts games with their path (sceKernelLoadExecVSHMs2); an empty one is the launcher's restart / a player's
+ * return to it. Not in the launcher (left as the CFW sets it up), not on a PSP-1000 (no extra RAM) or Go (its
+ * pause feature keeps a game image in the extra RAM), not for UMD / ISO / PSN games (apitype).
+ * ON by default; ms0:/PSP/PSPURP/xmem-off.txt switches it off, ms0:/PSP/PSPURP/xmem-on.txt (content: the largest
+ * p2 in KB) caps it. MEMSIZE 2 grows by 16 MB at most. p9 keeps 1 MB at p2's new end (xmem.c): growing over all of
+ * p9 hung every game (2026-12-11), with the 1 MB kept TIC-80 got 34.7 MB (p2 39 MB) and 46 MB (p2 51 MB) heaps on
+ * the Slim and returned to the launcher (HW 2026-12-12). Logged as "xmem: ..." in menu.log.
+ * ms0:/PSP/PSPURP/xmem-probe.txt ("grow" / "obs", one boot): also logs the partitions at every later module start,
+ * every 2 s in game and at the LoadExec to ms0:/PSP/PSPURP/xmem.log (synchronous writes), for HW diagnosis;
+ * "grow" grows for any game boot, whatever its MEMSIZE. */
+static int xm_mode;      /* probe: 0 off, 1 observe, 2 grow */
+static int xm_uprobe;    /* probe "uprobe": observe + user-mode access test of the extra RAM (xmem_user_probe) */
+static int xm_want;      /* 1 / 2 = MEMSIZE of the booted EBOOT: grow; 0 = no */
+/* the largest p2 (xmem-on.txt / probe "grow <kb>"; 0 = no cap: up to the next partition less p9's 1 MB) */
+static unsigned xm_cap_kb;
+static int xm_mods, xm_res;
+static STMOD_HANDLER xm_prev;
+static void xm_file(const char *tag, const char *s, int trunc) {
+	if (!xm_mode) return;
+	SceUID fd = sceIoOpen("ms0:/PSP/PSPURP/xmem.log", PSP_O_WRONLY | PSP_O_CREAT | (trunc ? PSP_O_TRUNC : PSP_O_APPEND), 0777);
+	if (fd < 0) return;
+	char t[16] = "[";
+	scat_int(t, (int)(now_ms() / 100));
+	scat(t, "] ");
+	sceIoWrite(fd, t, slen(t));
+	sceIoWrite(fd, tag, slen(tag));
+	sceIoWrite(fd, s, slen(s));
+	sceIoWrite(fd, "\n", 1);
+	sceIoClose(fd);
+}
+static int xm_on_start(SceModule *mod) {
+	static char s[400];
+	char tag[64];
+	if (xm_mode && xm_mods++ < 48) {
+		scpy(tag, "mod ");
+		int n = slen(tag);
+		for (int i = 0; i < 27 && mod->modname[i]; i++) tag[n++] = mod->modname[i];
+		tag[n] = 0;
+		scat(tag, mod->attribute & 0x1000 ? " k:" : " u:");
+		xmem_snapshot(s, sizeof s);
+		xm_file(tag, s, 0);
+	}
+	return xm_prev ? xm_prev(mod) : 0;
+}
+static int xm_thread(SceSize a, void *p) {
+	(void)a; (void)p;
+	static char s[400];
+	for (int i = 1; i <= 10; i++) {
+		sceKernelDelayThread(2000000);
+		xmem_snapshot(s, sizeof s);
+		xm_file("t: ", s, 0);
+	}
+	return 0;
+}
+/* MEMSIZE of an EBOOT.PBP / PARAM.SFO (-1 none / unreadable) */
+static int xm_memsize_of(const char *path) {
+	static unsigned char b[2048];
+	SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (fd < 0) return -1;
+	int n = sceIoRead(fd, b, sizeof b);
+	sceIoClose(fd);
+	return n > 0 ? xmc_sfo_memsize(b, n) : -1;
+}
+/* 1 = path is the launcher's EBOOT (<home>/EBOOT.PBP on ms0: or ef0:) */
+static int xm_is_launcher(const char *path) {
+	static char h[PSPURP_HOME_MAX + 16];
+	const char *devs[2] = { "ms0:", "ef0:" };
+	for (int d = 0; d < 2; d++) {
+		pspurp_home_get(devs[d], h, PSPURP_HOME_MAX);
+		scat(h, "/EBOOT.PBP");
+		if (slen(path) == slen(h) && ci_contains(path, h)) return 1;
+	}
+	return 0;
+}
+/* Probe boots only: a test build of this plugin puts the menu named by the test script back in its place before it
+ * grows anything (ms0:/PSP/PSPURP/xmem-restore.prx -> ms0:/SEPLUGINS/pspurp_menu.prx, through a .xm copy and a
+ * rename), so the boot after a hang (power cycle) runs that menu. This boot keeps running the loaded test build. */
+static void xm_self_restore(char *s) {
+	static unsigned char buf[8192];
+	const char *src = "ms0:/PSP/PSPURP/xmem-restore.prx", *dst = "ms0:/SEPLUGINS/pspurp_menu.prx",
+	           *tmp = "ms0:/SEPLUGINS/pspurp_menu.prx.xm";
+	SceUID in = sceIoOpen(src, PSP_O_RDONLY, 0);
+	if (in < 0) { scpy(s, "restore: no xmem-restore.prx"); return; }
+	int size = (int)sceIoLseek(in, 0, PSP_SEEK_END), tot = 0, n, ok = size > 0;
+	sceIoLseek(in, 0, PSP_SEEK_SET);
+	SceUID out = ok ? sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777) : -1;
+	if (out < 0) ok = 0;
+	while (ok && (n = sceIoRead(in, buf, sizeof buf)) > 0) { if (sceIoWrite(out, buf, n) != n) ok = 0; tot += n; }
+	sceIoClose(in);
+	if (out >= 0) sceIoClose(out);
+	if (ok && tot == size) {
+		sceIoRemove(dst);
+		ok = sceIoRename(tmp, dst) >= 0;
+		if (ok) sceIoRemove(src);
+	} else ok = 0;
+	scpy(s, ok ? "restore: menu put back (" : "restore: FAILED (");
+	scat_int(s, tot);
+	scat(s, " of ");
+	scat_int(s, size);
+	scat(s, " bytes)");
+}
+/* the first number in s into *kb (left as is when there is none) */
+static void xm_parse_kb(const char *s, unsigned *kb) {
+	while (*s && (*s < '0' || *s > '9')) s++;
+	if (!*s) return;
+	*kb = 0;
+	while (*s >= '0' && *s <= '9') *kb = *kb * 10 + (unsigned)(*s++ - '0');
+}
+static void xm_boot(void) {
+	static char s[400], eb[200];
+	char b[24] = { 0 };
+	int on = !exists("ms0:/PSP/PSPURP/xmem-off.txt");
+	SceUID fd = sceIoOpen("ms0:/PSP/PSPURP/xmem-on.txt", PSP_O_RDONLY, 0);
+	if (fd >= 0) {
+		sceIoRead(fd, b, sizeof b - 1);
+		sceIoClose(fd);
+		xm_parse_kb(b, &xm_cap_kb);
+	}
+	const char *f = "ms0:/PSP/PSPURP/xmem-probe.txt";
+	fd = sceIoOpen(f, PSP_O_RDONLY, 0);
+	if (fd >= 0) {   /* one boot only: "obs" | "grow" [<max p2 KB>, 0 = no cap] */
+		for (unsigned i = 0; i < sizeof b; i++) b[i] = 0;
+		sceIoRead(fd, b, sizeof b - 1);
+		sceIoClose(fd);
+		sceIoRemove(f);
+		if (!exists(f)) xm_mode = b[0] == 'g' ? 2 : 1;
+		if (xm_mode == 1 && b[0] == 'u') xm_uprobe = 1;
+		if (xm_mode == 2) xm_parse_kb(b, &xm_cap_kb);
+	}
+	int api = sceKernelInitApitype(), mdl = linked((void *)sceKernelGetModel) ? sceKernelGetModel() : -1;
+	const char *ifn = sceKernelInitFileName();
+	PspSysmemPartitionInfo u, x;
+	u.size = x.size = sizeof u;
+	int q = sceKernelQueryMemoryPartitionInfo(2, &u) >= 0 && sceKernelQueryMemoryPartitionInfo(9, &x) >= 0;
+	int ms = -1, game = 0;
+	eb[0] = 0;
+	if (api != 0x141 && api != 0x152) scpy(xm_note, "not a homebrew boot");
+	else if (mdl <= 0 || mdl == 4) scpy(xm_note, "model without usable extra RAM");
+	else if (!q || !x.memsize || u.memsize != 24u << 20) {
+		scpy(xm_note, "user partition already ");
+		scat_int(xm_note, q ? (int)(u.memsize >> 10) : -1);
+		scat(xm_note, "k");
+	} else if (!ifn || !ifn[0]) scpy(xm_note, "no boot file (the launcher's restart / return): left alone");
+	else if (slen(ifn) >= (int)sizeof eb) scpy(xm_note, "boot file name too long");
+	else if (xm_is_launcher(ifn)) scpy(xm_note, "the launcher: left alone");
+	else {
+		scpy(eb, ifn);
+		game = 1;
+		ms = xm_memsize_of(eb);
+		scpy(xm_note, "MEMSIZE ");
+		scat_int(xm_note, ms);
+		scat(xm_note, " ");
+		scat(xm_note, eb);
+		if (!on) scat(xm_note, " (off: xmem-off.txt)");
+		else if (ms == 1 || ms == 2) xm_want = ms;
+	}
+	if (xm_mode) {
+		scpy(s, xm_mode == 2 ? "grow" : "obs");
+		scat(s, " apitype ");
+		scat_hex(s, (unsigned)api);
+		scat(s, " model ");
+		scat_int(s, mdl);
+		scat(s, " file ");
+		scat(s, ifn ? ifn : "-");
+		scat(s, " | ");
+		scat(s, xm_note);
+		xm_file("xmem probe: ", s, 1);
+		xmem_layout(s, sizeof s);
+		xm_file("layout:", s, 0);
+		xmem_snapshot(s, sizeof s);
+		xm_file("module_start:", s, 0);
+		char r[96] = "prot";
+		static const u32 regs[] = { 0xBC000000, 0xBC000004, 0xBC000008, 0xBC00000C, 0xBC000040, 0xBC000044, 0xBC000048, 0xBC00004C };
+		for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; i++) { scat(r, " "); scat_hex(r, *(volatile u32 *)regs[i]); }
+		xm_file(r, "", 0);
+		xmem_prot_report(s, sizeof s);
+		xm_file(s, "", 0);
+		xmem_ddr_report(s, sizeof s);
+		xm_file(s, "", 0);
+		if (xm_uprobe) {   /* "uprobe": user-mode access to p2 (control), p9's RAM and the RAM after it, ascending */
+			static const unsigned ua[] = { 0x08A00000, 0x09F00000, 0x0A000100, 0x0A200100, 0x0A5FFF00, 0x0A600100,
+			                               0x0A7FFF00, 0x0A800100, 0x0A940100, 0x0AC00100, 0x0AFE0000, 0x0B200100,
+			                               0x0B800100, 0x0BAFFF00 };
+			xm_file("uprobe: start", "", 0);
+			xmem_user_probe(s, sizeof s, ua, sizeof ua / sizeof ua[0]);
+			xm_file(s, "", 0);
+		}
+		if (xm_mode == 1) xm_want = 0;           /* observe only */
+		else if (game && !xm_want) xm_want = 1;  /* the probe grows whatever MEMSIZE says */
+	}
+	if (xm_mode && xm_want) {
+		xm_self_restore(s);
+		xm_file(s, "", 0);
+	}
+	if (xm_want) {
+		unsigned cap = xm_want == 2 && (!xm_cap_kb || xm_cap_kb > 40960) ? 40960 : xm_cap_kb;   /* MEMSIZE 2: p2 + 16 MB at most */
+		xm_res = xmem_grow(xm_rep, sizeof xm_rep, cap);
+		if (xm_mode) {
+			xm_file("grow: ", xm_rep, 0);
+			xmem_snapshot(s, sizeof s);
+			xm_file("after:", s, 0);
+			xmem_prot_report(s, sizeof s);
+			xm_file(s, "", 0);
+		}
+	}
+	if (!xm_mode) return;
+	if (linked((void *)sctrlHENSetStartModuleHandler)) xm_prev = sctrlHENSetStartModuleHandler(xm_on_start);
+	SceUID th = sceKernelCreateThread("PspurpXmem", xm_thread, 0x30, 0x1000, 0, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+}
+
 int module_start(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	int kc = sceKernelInitKeyConfig();
@@ -2260,8 +2891,10 @@ int module_start(SceSize args, void *argp) {
 		return 0;
 	}
 	if (kc != PSP_INIT_KEYCONFIG_GAME) return 0;   /* POPS, updater, apps: nothing */
+	xm_boot();
 	log_sema = sceKernelCreateSema("PspurpMenuLog", 0, 1, 1, NULL);
 	cardio_init();
+	crash_hook_install();   /* first, so the game's / players' / links' own handlers (registered later) come first */
 	SceUID th = sceKernelCreateThread("PspurpMenu", main_thread, 0x10, 0x2000, 0, NULL);
 	if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	SceUID wd = sceKernelCreateThread("PspurpMenuWd", watchdog_thread, 0x0F, 0x1000, 0, NULL);
@@ -2269,9 +2902,44 @@ int module_start(SceSize args, void *argp) {
 	return 0;
 }
 
+/* Every LoadExec calls module_reboot_phase (3, then 2) of each started kernel module, after the user modules'
+ * module_reboot_before and before the user threads are suspended (uOFW loadexec runExec / modulemgr
+ * sceKernelRebootPhaseForKernel). A LoadExec someone else started while our menu is open (another plugin's exit,
+ * a crash handler): close the menu first so the reboot never runs with the game paused by us, our frame on top,
+ * input masked or the card lock held; then our main thread parks. Bounded: <= 1 s, then the watchdog's forced close. */
+int module_reboot_phase(int phase, void *argp, int a3, int a4) {
+	(void)argp; (void)a3; (void)a4;
+	if (xm_mode) {
+		static char s[400];
+		xmem_snapshot(s, sizeof s);
+		xm_file(phase == 3 ? "reboot 3:" : "reboot 2:", s, 0);
+	}
+
+	if (phase != 3 || rebooting) return 0;
+	rebooting = 1;
+	if (sceKernelGetThreadId() == main_thid) return 0;   /* our own LoadExec (Back to PSPURP): the menu is closed then */
+	if (!in_menu && !shown && !paused) return 0;          /* main parks at its next tick (20 ms) */
+	logs("reboot: LoadExec with the menu open -> closing it first");
+	for (int i = 0; i < 40 && !main_parked; i++) sceKernelDelayThread(25000);
+	if (!main_parked) {
+		resume_game();
+		cardio_set_menu_open(0);
+		cardio_force_release();
+		menu_card_held = 0;
+		sceCtrlSetButtonIntercept(USER_BUTTONS, SCE_CTRL_MASK_NO_MASK);
+		sceDisplaySetFrameBufferInternal(0, 0, OV_STRIDE, 0, PSP_DISPLAY_SETBUF_NEXTFRAME);
+		shown = 0;
+		in_menu = 0;
+		logs("reboot: menu thread did not close in 1 s -> forced closed");
+	}
+	return 0;
+}
+
 int module_stop(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	if (pw_slot >= 0 && linked((void *)scePowerUnregisterCallback)) scePowerUnregisterCallback(pw_slot);
 	pw_slot = -1;
+	if (crash_registered) sceKernelReleaseDefaultExceptionHandler((void *)psplinkDefaultExHandler);
+	crash_registered = 0;
 	return 0;
 }

@@ -29,6 +29,7 @@ static volatile int depth;
 static volatile int menu_open, quiet;
 static volatile unsigned coop_t;
 volatile unsigned cardio_refused_mem, cardio_refused_busy, cardio_takeovers;
+volatile int cardio_taker;     /* the thread that took the lock over last (menu.log names it) */
 
 static unsigned ms_now(void) { return sceKernelGetSystemTimeLow() / 1000; }
 
@@ -36,12 +37,15 @@ void cardio_init(void) {
 	if (sema < 0) sema = sceKernelCreateSema("PspurpCard", 0, 1, 1, NULL);
 }
 
+/* 0 only for a thread that is gone (deleted, ended, killed); a suspended or waiting holder is alive, and so is one the
+ * status call can not read for another reason (a false "gone" would let two writers into the card at once) */
 static int owner_alive(SceUID t) {
 	SceKernelThreadInfo info;
 	char *c = (char *)&info;
 	for (unsigned i = 0; i < sizeof info; i++) c[i] = 0;
 	info.size = sizeof info;
-	if (sceKernelReferThreadStatus(t, &info) < 0) return 0;
+	int r = sceKernelReferThreadStatus(t, &info);
+	if (r < 0) return r != (int)0x80020198;   /* SCE_KERNEL_ERROR_UNKNOWN_THID */
 	return !(info.status & (PSP_THREAD_STOPPED | PSP_THREAD_KILLED));
 }
 
@@ -61,14 +65,17 @@ int cardio_lock(int ms) {
 			r = sceKernelWaitSema(sema, 1, &to);
 		}
 		if (r >= 0) { owner = me; depth = 1; return 1; }
-		if (ms == 0) return 0;
-		/* a holder that is gone (a game thread killed with its game) never gives it back */
+		/* a holder that is gone (a game thread killed with its game, or by its own watchdog in a write) never gives
+		 * it back: checked by a try-once too, so retries that never wait still heal it */
 		SceUID o = owner;
-		if (o && !owner_alive(o) && owner == o) {
-			cardio_takeovers++;
-			owner = me; depth = 1;
-			return 1;
+		if (o && o != me && !owner_alive(o)) {
+			int f = sceKernelCpuSuspendIntr();   /* one waiter wins (two could see the same dead holder) */
+			int won = owner == o;
+			if (won) { owner = me; depth = 1; cardio_takeovers++; cardio_taker = me; }
+			sceKernelCpuResumeIntr(f);
+			if (won) return 1;   /* the sema count the dead holder took is ours now */
 		}
+		if (ms == 0) return 0;
 	}
 }
 

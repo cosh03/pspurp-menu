@@ -25,7 +25,7 @@
     "mouse.R = wheel:down\n" \
     "[love-keyboard]\n" \
     "engine = love\n" \
-    "name = LOVE keyboard: arrows + Space\n" \
+    "name = LOVE keyboard\n" \
     "stick = analog\n" \
     "mouse = auto\n" \
     "UP = pad:dpup key:up key:w\n" \
@@ -67,7 +67,7 @@
     "mouse.R = wheel:down\n" \
     "[pico8-symbols]\n" \
     "engine = pico8\n" \
-    "name = PICO-8 symbols match (Cross = X, Circle = O)\n" \
+    "name = PICO-8 symbols\n" \
     "stick = dpad\n" \
     "UP = p8:up\n" \
     "DOWN = p8:down\n" \
@@ -83,7 +83,7 @@
     "SELECT = sys:stretch\n" \
     "[pico8-classic]\n" \
     "engine = pico8\n" \
-    "name = PICO-8 classic (Cross = O, Circle = X)\n" \
+    "name = PICO-8 classic\n" \
     "stick = dpad\n" \
     "UP = p8:up\n" \
     "DOWN = p8:down\n" \
@@ -99,7 +99,7 @@
     "SELECT = sys:stretch\n" \
     "[tic80-default]\n" \
     "engine = tic80\n" \
-    "name = TIC-80 default\n" \
+    "name = TIC-80\n" \
     "stick = dpad\n" \
     "UP = tic:up key:up\n" \
     "DOWN = tic:down key:down\n" \
@@ -115,7 +115,7 @@
     "SELECT = key:space\n" \
     "[ags-default]\n" \
     "engine = ags\n" \
-    "name = AGS default\n" \
+    "name = AGS\n" \
     "stick = mouse\n" \
     "UP = cursor:up\n" \
     "DOWN = cursor:down\n" \
@@ -131,7 +131,7 @@
     "SELECT = key:tab\n" \
     "[easyrpg-default]\n" \
     "engine = easyrpg\n" \
-    "name = EasyRPG default\n" \
+    "name = EasyRPG\n" \
     "stick = dpad\n" \
     "UP = rpg:up\n" \
     "DOWN = rpg:down\n" \
@@ -147,7 +147,7 @@
     "SELECT = none\n" \
     "[bitsy-default]\n" \
     "engine = bitsy\n" \
-    "name = Bitsy default\n" \
+    "name = Bitsy\n" \
     "stick = dpad\n" \
     "UP = bitsy:up\n" \
     "DOWN = bitsy:down\n" \
@@ -163,7 +163,7 @@
     "SELECT = none\n" \
     "[retro-default]\n" \
     "engine = retro\n" \
-    "name = RetroArch: A on Cross\n" \
+    "name = RetroArch\n" \
     "stick = dpad\n" \
     "UP = retro:up\n" \
     "DOWN = retro:down\n" \
@@ -176,5 +176,66 @@
     "L = retro:l\n" \
     "R = retro:r\n" \
     "START = retro:start\n" \
-    "SELECT = retro:select\n"
+    "SELECT = retro:select\n" \
+    "[godot-default]\n" \
+    "engine = godot\n" \
+    "name = Godot\n" \
+    "[gamemaker-default]\n" \
+    "engine = gamemaker\n" \
+    "name = GameMaker\n" \
+    "[gamemaker-keyboard]\n" \
+    "engine = gamemaker\n" \
+    "name = GM keyboard\n" \
+    "stick = dpad\n" \
+    "mouse = auto\n" \
+    "UP = key:up\n" \
+    "DOWN = key:down\n" \
+    "LEFT = key:left\n" \
+    "RIGHT = key:right\n" \
+    "CROSS = key:z\n" \
+    "CIRCLE = key:x\n" \
+    "SQUARE = key:c\n" \
+    "TRIANGLE = key:space\n" \
+    "L = key:shift\n" \
+    "R = key:ctrl\n" \
+    "START = key:return\n" \
+    "SELECT = key:escape\n" \
+    "mouse.CROSS = mouse:1\n" \
+    "mouse.CIRCLE = mouse:2\n" \
+    "[gamemaker-mouse]\n" \
+    "engine = gamemaker\n" \
+    "name = GM mouse + WASD\n" \
+    "stick = mouse\n" \
+    "mouse = auto\n" \
+    "UP = key:space\n" \
+    "DOWN = key:shift\n" \
+    "LEFT = key:q\n" \
+    "RIGHT = key:e\n" \
+    "CROSS = key:s\n" \
+    "CIRCLE = key:d\n" \
+    "SQUARE = key:a\n" \
+    "TRIANGLE = key:w\n" \
+    "L = mouse:2\n" \
+    "R = mouse:1\n" \
+    "START = key:return\n" \
+    "SELECT = key:escape\n" \
+    "[gamemaker-gamepad]\n" \
+    "engine = gamemaker\n" \
+    "name = GM gamepad\n" \
+    "stick = analog\n" \
+    "mouse = auto\n" \
+    "UP = pad:dpup\n" \
+    "DOWN = pad:dpdown\n" \
+    "LEFT = pad:dpleft\n" \
+    "RIGHT = pad:dpright\n" \
+    "CROSS = pad:a\n" \
+    "CIRCLE = pad:b\n" \
+    "SQUARE = pad:x\n" \
+    "TRIANGLE = pad:y\n" \
+    "L = pad:leftshoulder\n" \
+    "R = pad:rightshoulder\n" \
+    "START = pad:start\n" \
+    "SELECT = pad:back\n" \
+    "mouse.CROSS = mouse:1\n" \
+    "mouse.CIRCLE = mouse:2\n"
 #endif

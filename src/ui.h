@@ -8,6 +8,11 @@
 
 /* a middle dot in MenuView text */
 #define UI_DOT '\x01'
+/* button symbols in footer hints (drawn in the accent colour, as the launcher's icon hints):
+ * Cross, Circle, the d-pad's Left/Right pair; strings: "\x02 set   \x03 back" (a space after each) */
+#define UI_CROSS '\x02'
+#define UI_CIRCLE '\x03'
+#define UI_LR '\x04'
 
 #define SCR_W 480
 #define SCR_H 272
